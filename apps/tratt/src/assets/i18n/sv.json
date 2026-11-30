@@ -872,12 +872,12 @@
       "audio_details_not_attached": "Ljud inte bifogat",
       "audio_details_pending": "Ljudets detaljer visas när ljudet har lästs in",
       "coverage": {
-        "none": "Ingen text än",
-        "partial": "{{withText}} av {{segments}} segment har text · {{percent}} % av ljudet",
-        "done_visp": "Markerad som klar",
-        "done_run": "Transkriberad",
+        "none": "Inte transkriberad än",
+        "partial": "{{notated}} av {{segments}} segment transkriberade · {{percent}} % av ljudet",
+        "done": "Markerad som klar",
         "mark_done": "Klar",
         "mark_done_hint": "Klicka för att markera som klar (projektägaren ser det i Visp)",
+        "mark_done_hint_local": "Klicka för att markera som klar",
         "unmark_done_hint": "Klicka för att markera som inte klar"
       },
       "reattach_hint": "Tratt sparar dina transkriptioner i webbläsaren, men inte ljudfilerna. Efter en omladdning är ljudet borta: bifoga samma fil igen för att fortsätta."

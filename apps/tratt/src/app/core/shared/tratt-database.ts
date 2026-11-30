@@ -821,6 +821,8 @@ export interface IIDBModeOptions {
    * never survives a reload.
    */
   runState?: BundleRunState;
+  /** The user marked the bundle done (see AnnotationState.markedDone). */
+  markedDone?: boolean;
 }
 
 export interface IIDBApplicationOptions {

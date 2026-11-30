@@ -558,12 +558,12 @@
       "audio_details_not_attached": "Audio non collegato",
       "audio_details_pending": "I dettagli dell'audio compaiono quando l'audio è stato caricato",
       "coverage": {
-        "none": "Ancora nessun testo",
-        "partial": "{{withText}} di {{segments}} segmenti hanno testo · {{percent}}% dell'audio",
-        "done_visp": "Segnato come completato",
-        "done_run": "Trascritto",
+        "none": "Non ancora trascritto",
+        "partial": "{{notated}} di {{segments}} segmenti trascritti · {{percent}}% dell'audio",
+        "done": "Segnato come completato",
         "mark_done": "Completato",
         "mark_done_hint": "Fai clic per segnare come completato (il responsabile del progetto lo vede in Visp)",
+        "mark_done_hint_local": "Fai clic per segnare come completato",
         "unmark_done_hint": "Fai clic per segnare come non completato"
       },
       "reattach_hint": "Tratt conserva le trascrizioni in questo browser, ma non i file audio. Dopo un ricaricamento l'audio non c'è più: collega di nuovo lo stesso file per continuare."

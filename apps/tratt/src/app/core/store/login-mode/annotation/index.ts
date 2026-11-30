@@ -85,6 +85,12 @@ export interface AnnotationState extends UndoRedoState {
     };
   };
   sessionFile?: SessionFile;
+  /**
+   * The user marked this recording's transcription as done (offline; in
+   * VISP the bundle list's `finishedEditing` says it). Only ever set by the
+   * user: a transcription run fills a transcript, it does not finish it.
+   */
+  markedDone?: boolean;
 }
 
 export interface AnnotationSessionState {

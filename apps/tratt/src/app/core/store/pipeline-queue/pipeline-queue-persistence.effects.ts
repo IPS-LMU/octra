@@ -79,6 +79,25 @@ export class PipelineQueuePersistenceEffects {
   );
 
   /**
+   * Persists the user's Done mark into the bundle's own options row. Lives
+   * here because this effect already writes one bundle's options row by its
+   * explicit id; `IDBEffects.savemodeOptions$` writes the SELECTED bundle's,
+   * and the row clicked in the bundle list is usually another one.
+   */
+  saveMarkedDone$ = createEffect(
+    () =>
+      this.actions$.pipe(
+        ofType(LoginModeActions.setBundleDone),
+        withLatestFrom(this.store),
+        mergeMap(
+          ([action, appState]) =>
+            this.writeOne(action.bundleId, appState) ?? EMPTY,
+        ),
+      ),
+    { dispatch: false },
+  );
+
+  /**
    * Persists a transcript the queue produced for a bundle that is usually
    * NOT the selected one.
    *

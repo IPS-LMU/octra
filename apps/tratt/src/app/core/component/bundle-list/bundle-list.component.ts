@@ -168,36 +168,56 @@ export class BundleListComponent {
   }
 
   /**
-   * Whether a row counts as done: in VISP, marked finished by the user (what
-   * the project owner sees); offline, transcribed by a completed run (what
+   * Whether the user marked a row done. Only the user decides this, never a
+   * transcription run: in VISP it is the bundle list's `finishedEditing`
+   * (what the project owner sees), offline the bundle's own mark (what
    * "Delete done" removes).
    */
-  isDone(bundleId: string, runState: string): boolean {
+  isDone(bundle: { bundleId: string; markedDone: boolean }): boolean {
     return this.isVisp()
-      ? this.vispInfo(bundleId)?.ref.finishedEditing === true
-      : runState === 'done';
+      ? this.vispInfo(bundle.bundleId)?.ref.finishedEditing === true
+      : bundle.markedDone;
   }
 
   /**
-   * VISP rows toggle done from the ring. Not for a bundle VISP no longer
-   * assigns or that is in conflict (its row asks the user to resolve that
-   * first), nor for one never opened: it has no transcript to save with it.
+   * Every row toggles done from its ring. In VISP not a bundle VISP no
+   * longer assigns or that is in conflict (its row asks the user to resolve
+   * that first).
    */
   canToggleDone(bundleId: string): boolean {
-    const v = this.isVisp() ? this.vispInfo(bundleId) : undefined;
+    if (!this.isVisp()) return true;
+    const v = this.vispInfo(bundleId);
     return !!v && !v.unassigned && v.error?.kind !== 'stale';
   }
 
+  /**
+   * In VISP the mark is saved with the transcript, so not for a bundle never
+   * opened (it has none yet) nor while a save is under way.
+   */
   canToggleDoneNow(bundleId: string): boolean {
+    if (!this.isVisp()) return true;
     const v = this.vispInfo(bundleId);
     return !!v?.opened && v.sync !== 'saving';
   }
 
-  /** Saved with the transcript; an existing comment (set in Artic) is kept. */
-  onToggleDone(bundleId: string): void {
-    const ref = this.vispInfo(bundleId)?.ref;
+  /**
+   * VISP: saved with the transcript; an existing comment (set in Artic) is
+   * kept. Offline: stored with the bundle in this browser.
+   */
+  onToggleDone(bundle: { bundleId: string; markedDone: boolean }): void {
+    if (!this.isVisp()) {
+      this.store.dispatch(
+        LoginModeActions.setBundleDone({
+          mode: LoginMode.LOCAL,
+          bundleId: bundle.bundleId,
+          done: !bundle.markedDone,
+        }),
+      );
+      return;
+    }
+    const ref = this.vispInfo(bundle.bundleId)?.ref;
     if (!ref) return;
-    void this.visp.saveBundle(bundleId, {
+    void this.visp.saveBundle(bundle.bundleId, {
       finishedEditing: ref.finishedEditing !== true,
     });
   }
@@ -210,23 +230,23 @@ export class BundleListComponent {
     const t = (key: string, params?: Record<string, unknown>) =>
       this.transloco.translate('workbench.bundle_list.coverage.' + key, params);
     const parts = [
-      coverage && coverage.withText > 0
+      coverage && coverage.notated > 0
         ? t('partial', {
-            withText: coverage.withText,
+            notated: coverage.notated,
             segments: coverage.segments,
             percent: this.coveragePercent(coverage),
           })
         : t('none'),
     ];
     if (done) {
-      parts.push(t(this.isVisp() ? 'done_visp' : 'done_run'));
+      parts.push(t('done'));
     }
     return parts.join(' · ');
   }
 
   /** Whole percent, but never 0 with text nor 100 with a gap left. */
   coveragePercent(coverage: TranscriptCoverage | undefined): number {
-    if (!coverage || coverage.withText === 0) return 0;
+    if (!coverage || coverage.notated === 0) return 0;
     const pct = Math.round(coverage.fraction * 100);
     return coverage.fraction < 1 ? Math.min(99, Math.max(1, pct)) : 100;
   }
@@ -343,7 +363,7 @@ export class BundleListComponent {
 
   async onClearFinished(): Promise<void> {
     const ids = this.bundles()
-      .filter((b) => b.run.state === 'done')
+      .filter((b) => b.markedDone)
       .map((b) => b.bundleId);
     if (ids.length === 0) {
       return;

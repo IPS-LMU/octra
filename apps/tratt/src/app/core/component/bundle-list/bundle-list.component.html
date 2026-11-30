@@ -228,11 +228,11 @@
                 }}
               </span>
             } @else {
-              <!-- How much of the audio has text, filling a ring; a check in
-                   it when done (VISP: marked by the user, who toggles it
-                   here; offline: transcribed by a run). The number is the
-                   segments with text. -->
-              @let done = isDone(bundle.bundleId, bundle.run.state);
+              <!-- How much of the audio is transcribed (a pause notated with
+                   the break marker counts), filling a ring, with the same
+                   percentage beside it; a check in it when the user marked
+                   the bundle done, which they toggle here. -->
+              @let done = isDone(bundle);
               @let pct = coveragePercent(bundle.coverage);
               @let label = coverageText(bundle.coverage, done);
               <ng-template #ring>
@@ -265,11 +265,7 @@
                     />
                   }
                 </svg>
-                @if (bundle.coverage?.withText) {
-                  <span class="bundle-list__ring-count">{{
-                    bundle.coverage?.withText
-                  }}</span>
-                }
+                <span class="bundle-list__ring-count">{{ pct }}%</span>
               </ng-template>
               @if (canToggleDone(bundle.bundleId)) {
                 <button
@@ -286,11 +282,13 @@
                     '\n' +
                     ((done
                       ? 'workbench.bundle_list.coverage.unmark_done_hint'
-                      : 'workbench.bundle_list.coverage.mark_done_hint'
+                      : isVisp()
+                        ? 'workbench.bundle_list.coverage.mark_done_hint'
+                        : 'workbench.bundle_list.coverage.mark_done_hint_local'
                     ) | transloco)
                   "
                   [disabled]="!canToggleDoneNow(bundle.bundleId)"
-                  (click)="onToggleDone(bundle.bundleId)"
+                  (click)="onToggleDone(bundle)"
                 >
                   <ng-container [ngTemplateOutlet]="ring" />
                 </button>

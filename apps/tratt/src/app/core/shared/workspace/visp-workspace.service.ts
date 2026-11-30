@@ -13,10 +13,7 @@ import { SampleUnit } from '@tratt/media';
 import { SessionFile } from '../../obj/SessionFile';
 import { LoginMode, RootState } from '../../store';
 import { AuthenticationStoreService } from '../../store/authentication/authentication-store.service';
-import {
-  breakMarkerCodeOf,
-  selectLocalMode,
-} from '../../store/login-mode/annotation/annotation.selectors';
+import { selectLocalMode } from '../../store/login-mode/annotation/annotation.selectors';
 import {
   DEFAULT_BUNDLE_ID,
   IdentifiedAnnotationState,
@@ -550,10 +547,7 @@ export class VispWorkspaceService {
     this.cancelDraftWrite(bundleId);
     this.patch(bundleId, { sync: 'saving', error: undefined });
     try {
-      await this.source!.save(b.ref, level, meta, {
-        force: options.force,
-        breakMarker: breakMarkerCodeOf(entity!.guidelines),
-      });
+      await this.source!.save(b.ref, level, meta, { force: options.force });
       this.baseline.set(bundleId, level);
       await this.drafts!.delete(b.ref);
       this.patch(bundleId, {
@@ -662,9 +656,7 @@ export class VispWorkspaceService {
     const level = this.plainLevelOf(bundleId, entity);
     if (!level) return;
     if (!b.opened) this.patch(bundleId, { opened: true });
-    const dirty =
-      ownedLevelKey(level) !==
-      ownedLevelKey(this.plain(base, breakMarkerCodeOf(entity.guidelines)));
+    const dirty = ownedLevelKey(level) !== ownedLevelKey(this.plain(base));
     if (dirty) {
       this.scheduleDraftWrite(bundleId, b.ref, level);
     } else {
@@ -705,17 +697,12 @@ export class VispWorkspaceService {
       this.workspace.transcriptionLevel,
       sampleRate,
     );
-    return level
-      ? this.plain(level, breakMarkerCodeOf(entity.guidelines))
-      : undefined;
+    return level ? this.plain(level) : undefined;
   }
 
   /** A level as it would be written to VISP (see toPlainOwnedLevel). */
-  private plain(level: ISegmentLevel, breakMarker?: string): ISegmentLevel {
-    return toPlainOwnedLevel(level, {
-      allowedLabels: this.allowedLabels,
-      breakMarker,
-    });
+  private plain(level: ISegmentLevel): ISegmentLevel {
+    return toPlainOwnedLevel(level, { allowedLabels: this.allowedLabels });
   }
 
   private serverLevel(

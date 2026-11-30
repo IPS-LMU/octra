@@ -558,12 +558,12 @@
       "audio_details_not_attached": "Audio niet gekoppeld",
       "audio_details_pending": "De audiogegevens verschijnen zodra de audio is geladen",
       "coverage": {
-        "none": "Nog geen tekst",
-        "partial": "{{withText}} van {{segments}} segmenten hebben tekst · {{percent}}% van de audio",
-        "done_visp": "Gemarkeerd als klaar",
-        "done_run": "Getranscribeerd",
+        "none": "Nog niet getranscribeerd",
+        "partial": "{{notated}} van {{segments}} segmenten getranscribeerd · {{percent}}% van de audio",
+        "done": "Gemarkeerd als klaar",
         "mark_done": "Klaar",
         "mark_done_hint": "Klik om als klaar te markeren (de projecteigenaar ziet dit in Visp)",
+        "mark_done_hint_local": "Klik om als klaar te markeren",
         "unmark_done_hint": "Klik om als niet klaar te markeren"
       },
       "reattach_hint": "Tratt bewaart je transcripties in deze browser, maar niet de audiobestanden. Na herladen is de audio weg: koppel hetzelfde bestand opnieuw om verder te werken."

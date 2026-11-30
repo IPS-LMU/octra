@@ -936,12 +936,12 @@
       "audio_details_not_attached": "Audio not attached",
       "audio_details_pending": "Audio details appear once the audio has loaded",
       "coverage": {
-        "none": "No text yet",
-        "partial": "{{withText}} of {{segments}} segments have text · {{percent}}% of the audio",
-        "done_visp": "Marked done",
-        "done_run": "Transcribed",
+        "none": "Not transcribed yet",
+        "partial": "{{notated}} of {{segments}} segments transcribed · {{percent}}% of the audio",
+        "done": "Marked done",
         "mark_done": "Done",
         "mark_done_hint": "Click to mark as done (the project owner sees this in Visp)",
+        "mark_done_hint_local": "Click to mark as done",
         "unmark_done_hint": "Click to mark as not done"
       },
       "reattach_hint": "Tratt keeps your transcripts in this browser, but not the audio files. After a reload the audio is gone: attach the same file again to keep working."

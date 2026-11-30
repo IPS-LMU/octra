@@ -461,8 +461,9 @@
   flex: 1 0 100%;
 }
 
-// Coverage ring: fills with the share of the audio that has text; a check
-// inside when done. The count beside it is the segments with text.
+// Coverage ring: fills with the share of the audio that is transcribed (a
+// notated pause counts); a check inside when the user marked it done. The
+// percentage beside it is the same share.
 .bundle-list__coverage {
   display: inline-flex;
   flex: none;
@@ -539,7 +540,9 @@
   transform-origin: 10px 10px;
 }
 
+// Room for "100%", so the rings line up from row to row.
 .bundle-list__ring-count {
-  min-width: 1.5ch;
+  min-width: 4ch;
   text-align: end;
+  font-variant-numeric: tabular-nums;
 }

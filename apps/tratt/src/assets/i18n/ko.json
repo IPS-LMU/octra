@@ -558,12 +558,12 @@
       "audio_details_not_attached": "오디오가 연결되지 않음",
       "audio_details_pending": "오디오를 불러오면 오디오 정보가 표시됩니다",
       "coverage": {
-        "none": "아직 텍스트 없음",
-        "partial": "{{segments}}개 세그먼트 중 {{withText}}개에 텍스트 있음 · 오디오의 {{percent}}%",
-        "done_visp": "완료로 표시됨",
-        "done_run": "전사됨",
+        "none": "아직 전사되지 않음",
+        "partial": "{{segments}}개 세그먼트 중 {{notated}}개 전사됨 · 오디오의 {{percent}}%",
+        "done": "완료로 표시됨",
         "mark_done": "완료",
         "mark_done_hint": "클릭하여 완료로 표시 (프로젝트 소유자가 Visp에서 볼 수 있음)",
+        "mark_done_hint_local": "클릭하여 완료로 표시",
         "unmark_done_hint": "클릭하여 미완료로 표시"
       },
       "reattach_hint": "Tratt는 전사본을 이 브라우저에 보관하지만 오디오 파일은 보관하지 않습니다. 새로고침하면 오디오가 사라지므로, 같은 파일을 다시 연결해 작업을 계속하세요."

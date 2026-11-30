@@ -24,14 +24,12 @@ describe('finalizeTranscriptionAnnotJson', () => {
 
     expect(level.name).toBe('Default tier');
     expect(
-      level.items[0].labels.find(
-        (label) => label.name === 'Default tier',
-      )?.value,
+      level.items[0].labels.find((label) => label.name === 'Default tier')
+        ?.value,
     ).toBe('Hello');
     expect(
-      level.items[1].labels.find(
-        (label) => label.name === 'Default tier',
-      )?.value,
+      level.items[1].labels.find((label) => label.name === 'Default tier')
+        ?.value,
     ).toBe('World');
     expect(
       level.items[0].labels.find((label) => label.name === 'Speaker')?.value,
@@ -39,6 +37,61 @@ describe('finalizeTranscriptionAnnotJson', () => {
     expect(
       level.items[1].labels.find((label) => label.name === 'Speaker')?.value,
     ).toBe('Speaker 2');
+  });
+
+  // A run transcribes the whole recording: where it heard no speech the
+  // segment holds a pause, not nothing. Empty is kept for "not transcribed".
+  it('writes the break marker into every segment the run left without text', () => {
+    const annotJson = new OAnnotJSON('audio.wav', 'audio', 16000, []);
+    annotJson.levels = [
+      new OSegmentLevel('OCTRA_1', [
+        new OSegment(1, 0, 8000, [new OLabel('OCTRA_1', '')]),
+        new OSegment(2, 8000, 8000, [new OLabel('OCTRA_1', 'Hello')]),
+        new OSegment(3, 16000, 8000, [new OLabel('OCTRA_1', '  ')]),
+        new OSegment(4, 24000, 8000, []),
+      ]),
+    ];
+
+    const result = finalizeTranscriptionAnnotJson(annotJson, {
+      defaultLevelName: 'Default tier',
+    });
+    const level = result.levels[0] as OSegmentLevel<OSegment>;
+
+    expect(
+      level.items.map((item) =>
+        item.labels.map((label) => [label.name, label.value]),
+      ),
+    ).toEqual([
+      [['Default tier', '<P>']],
+      [['Default tier', 'Hello']],
+      [['Default tier', '<P>']],
+      [['Default tier', '<P>']],
+    ]);
+  });
+
+  it("uses the guidelines' break marker and leaves Speaker labels alone", () => {
+    const annotJson = new OAnnotJSON('audio.wav', 'audio', 16000, []);
+    annotJson.levels = [
+      new OSegmentLevel('OCTRA_1', [
+        new OSegment(1, 0, 16000, [
+          new OLabel('Speaker', 'S1'),
+          new OLabel('OCTRA_1', ''),
+        ]),
+      ]),
+    ];
+
+    const result = finalizeTranscriptionAnnotJson(annotJson, {
+      defaultLevelName: 'Default tier',
+      breakMarkerCode: '[pause]',
+    });
+    const level = result.levels[0] as OSegmentLevel<OSegment>;
+
+    expect(
+      level.items[0].labels.map((label) => [label.name, label.value]),
+    ).toEqual([
+      ['Speaker', 'S1'],
+      ['Default tier', '[pause]'],
+    ]);
   });
 
   it('marks every ASR-produced segment as non-verified', () => {

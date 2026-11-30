@@ -1,10 +1,8 @@
 import { Action, ActionReducer, on } from '@ngrx/store';
 import {
   OAnnotJSON,
-  OLabel,
   TrattAnnotation,
   TrattAnnotationSegment,
-  TrattAnnotationSegmentLevel,
 } from '@tratt/annotation';
 import { getProperties } from '@tratt/utilities';
 import { undoRedo } from 'ngrx-wieder';
@@ -87,6 +85,12 @@ function writeOptionToStore(
       state = {
         ...state,
         importConverter: value,
+      };
+      break;
+    case 'markedDone':
+      state = {
+        ...state,
+        markedDone: value === true,
       };
       break;
   }
@@ -304,6 +308,22 @@ function wrapAsLocalBundleCollectionReducer(
           // histories reset: Ctrl+Z after a re-run must not restore the
           // pre-run transcript (and persist it via save-after-undo).
           { ...existing, transcript, histories: {} },
+          state.bundles,
+        ),
+      };
+    }
+    if (action.type === LoginModeActions.setBundleDone.type) {
+      const { bundleId, done } = action as ReturnType<
+        typeof LoginModeActions.setBundleDone
+      >;
+      const existing = state.bundles.entities[bundleId];
+      if (!existing || (existing.markedDone === true) === done) {
+        return state;
+      }
+      return {
+        ...state,
+        bundles: localBundleAdapter.setOne(
+          { ...existing, markedDone: done },
           state.bundles,
         ),
       };
@@ -613,42 +633,12 @@ export class LoginModeReducers {
           },
         ) => {
           if (this.mode === mode) {
-            // Normalize empty/whitespace-only segments to the break marker so
-            // they display as "Silent transcription units" rather than "Empty".
-            const breakMarkerCode = (
-              selectedGuidelines as any
-            )?.json?.markers?.find((m: any) => m.type === 'break')?.code as
-              | string
-              | undefined;
-            let transcript = state.transcript;
-            if (breakMarkerCode && transcript) {
-              transcript = transcript.clone();
-              for (const level of transcript.levels) {
-                if (level instanceof TrattAnnotationSegmentLevel) {
-                  for (const item of (
-                    level as TrattAnnotationSegmentLevel<TrattAnnotationSegment>
-                  ).items) {
-                    const idx = item.labels.findIndex(
-                      (l) => l.name !== 'Speaker',
-                    );
-                    if (
-                      idx > -1 &&
-                      item.labels[idx].value.trim().length === 0
-                    ) {
-                      item.labels = [
-                        ...item.labels.slice(0, idx),
-                        new OLabel(item.labels[idx].name, breakMarkerCode),
-                        ...item.labels.slice(idx + 1),
-                      ];
-                    }
-                  }
-                }
-              }
-            }
-
+            // Empty segments stay empty: empty means not transcribed yet,
+            // the break marker means a notated pause (a run fills every
+            // segment without text with it). Rewriting empties here made
+            // only the bundle selected at session start look fully done.
             return {
               ...state,
-              transcript,
               projectConfig: projectSettings,
               logging: {
                 ...state.logging,

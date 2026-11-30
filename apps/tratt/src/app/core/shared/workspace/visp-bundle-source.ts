@@ -91,8 +91,6 @@ export interface SaveOptions {
    * now. The user's explicit "keep my version".
    */
   force?: boolean;
-  /** TRATT's break marker, written as an empty label. */
-  breakMarker?: string;
 }
 
 export class VispBundleSource implements BundleSource {
@@ -257,7 +255,6 @@ export class VispBundleSource implements BundleSource {
         await this.getDbConfig(),
         this.workspace.transcriptionLevel,
       ),
-      breakMarker: options.breakMarker,
     });
     const merged = spliceOwnedLevel(current, level);
     let saved: { annotationVersion?: string } | undefined;

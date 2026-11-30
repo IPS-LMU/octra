@@ -558,12 +558,12 @@
       "audio_details_not_attached": "未关联音频",
       "audio_details_pending": "音频加载后会显示音频信息",
       "coverage": {
-        "none": "尚无文本",
-        "partial": "{{segments}} 个片段中有 {{withText}} 个有文本 · 占音频的 {{percent}}%",
-        "done_visp": "已标记为完成",
-        "done_run": "已转写",
+        "none": "尚未转写",
+        "partial": "{{segments}} 个片段中已转写 {{notated}} 个 · 占音频的 {{percent}}%",
+        "done": "已标记为完成",
         "mark_done": "完成",
         "mark_done_hint": "点击标记为完成（项目负责人可在 Visp 中看到）",
+        "mark_done_hint_local": "点击标记为完成",
         "unmark_done_hint": "点击标记为未完成"
       },
       "reattach_hint": "Tratt 会在此浏览器中保存你的转写，但不保存音频文件。重新加载后音频会消失：重新关联同一个文件即可继续工作。"

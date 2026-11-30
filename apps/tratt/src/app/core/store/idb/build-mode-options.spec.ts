@@ -37,6 +37,16 @@ describe('buildModeOptions', () => {
     expect(options.user).toBeUndefined();
   });
 
+  it("writes the user's Done mark, and nothing for a bundle not marked", () => {
+    expect(
+      buildModeOptions(makeState({ markedDone: true }), undefined, undefined)
+        .markedDone,
+    ).toBe(true);
+    expect(
+      'markedDone' in buildModeOptions(makeState(), undefined, undefined),
+    ).toBe(false);
+  });
+
   it('carries the run state through when one is supplied', () => {
     expect(buildModeOptions(makeState(), undefined, 'done').runState).toBe(
       'done',

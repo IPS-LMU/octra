@@ -819,21 +819,23 @@ describe('BundleListComponent', () => {
       // bundle-a is awaiting its audio; its transcript state shows anyway.
       expect(rings()).toEqual([
         {
-          label: 'workbench.bundle_list.coverage.none',
+          label:
+            'workbench.bundle_list.coverage.none — workbench.bundle_list.coverage.mark_done',
           fill: null,
           check: false,
-          count: null,
+          count: '0%',
         },
         {
-          label: 'workbench.bundle_list.coverage.none',
+          label:
+            'workbench.bundle_list.coverage.none — workbench.bundle_list.coverage.mark_done',
           fill: null,
           check: false,
-          count: null,
+          count: '0%',
         },
       ]);
     });
 
-    it('fills the ring by the share of the audio with text and counts those segments', () => {
+    it('fills the ring by the share of the audio transcribed, a notated pause included, and shows it as a percentage', () => {
       const seg = (end: number, value: string) => ({
         time: { samples: end },
         labels: [{ name: 'T', value }],
@@ -852,7 +854,12 @@ describe('BundleListComponent', () => {
                     {
                       name: 'T',
                       type: 'SEGMENT',
-                      items: [seg(25, 'hi'), seg(75, ''), seg(100, 'there')],
+                      items: [
+                        seg(25, 'hi'),
+                        seg(50, '<P>'),
+                        seg(75, ''),
+                        seg(100, 'there'),
+                      ],
                     },
                   ],
                 },
@@ -864,14 +871,17 @@ describe('BundleListComponent', () => {
       } as unknown as RootState);
       fixture.detectChanges();
       expect(rings()[1]).toEqual({
-        label: 'workbench.bundle_list.coverage.partial',
-        fill: '50 100',
+        label:
+          'workbench.bundle_list.coverage.partial — workbench.bundle_list.coverage.mark_done',
+        fill: '75 100',
         check: false,
-        count: '2',
+        count: '75%',
       });
     });
 
-    it('puts a check in the ring of a bundle a run transcribed (what Delete done removes)', () => {
+    // Done is the user's call: a finished run fills the transcript but
+    // never marks it done.
+    it('leaves a bundle a run transcribed unchecked until the user marks it done', () => {
       store.setState({
         ...initialState,
         pipelineQueue: {
@@ -880,17 +890,56 @@ describe('BundleListComponent', () => {
         },
       } as unknown as RootState);
       fixture.detectChanges();
+      expect(rings()[0].check).toBe(false);
+
+      const dispatchSpy = jest.spyOn(store, 'dispatch');
+      const toggle = fixture.debugElement.queryAll(
+        By.css('button.bundle-list__coverage'),
+      )[0];
+      expect(toggle.nativeElement.getAttribute('aria-pressed')).toBe('false');
+      toggle.nativeElement.click();
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        LoginModeActions.setBundleDone({
+          mode: LoginMode.LOCAL,
+          bundleId: bundleA.bundleId,
+          done: true,
+        }),
+      );
+    });
+
+    it('puts a check in the ring of a bundle the user marked done, and unmarks it on a click', () => {
+      store.setState({
+        ...initialState,
+        localMode: {
+          ...initialState.localMode,
+          bundles: localBundleAdapter.setAll(
+            [{ ...bundleA, markedDone: true }, bundleB],
+            localBundleAdapter.getInitialState(),
+          ),
+        },
+      } as unknown as RootState);
+      fixture.detectChanges();
       expect(rings()[0]).toEqual(
         expect.objectContaining({
           label:
-            'workbench.bundle_list.coverage.none · workbench.bundle_list.coverage.done_run',
+            'workbench.bundle_list.coverage.none · workbench.bundle_list.coverage.done — workbench.bundle_list.coverage.mark_done',
           check: true,
         }),
       );
-      // Offline the ring only shows; there is nothing to toggle.
-      expect(
-        fixture.debugElement.query(By.css('button.bundle-list__coverage')),
-      ).toBeNull();
+
+      const dispatchSpy = jest.spyOn(store, 'dispatch');
+      const toggle = fixture.debugElement.queryAll(
+        By.css('button.bundle-list__coverage'),
+      )[0];
+      expect(toggle.nativeElement.getAttribute('aria-pressed')).toBe('true');
+      toggle.nativeElement.click();
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        LoginModeActions.setBundleDone({
+          mode: LoginMode.LOCAL,
+          bundleId: bundleA.bundleId,
+          done: false,
+        }),
+      );
     });
 
     it('puts select-all beside the column headings, above the rows', () => {
@@ -1201,21 +1250,24 @@ describe('BundleListComponent', () => {
       );
     });
 
-    it('clear finished removes only bundles whose run.state is done', async () => {
+    it('clear finished removes only bundles the user marked done', async () => {
       modalService.openModal.mockResolvedValue('yes');
-      // bundleA/bundleB fixtures at the top of this file don't carry a run
-      // status; override the mock store's runs feature so bundleA reads as
-      // 'done' for this one test — mirrors the "pipeline run status and
-      // retry" describe block's existing store.setState({...initialState,
-      // pipelineQueue: {...}}) pattern rather than a `store.state` getter,
-      // which MockStore/Store don't expose (see mock_store.d.ts).
+      // bundleA is marked done; bundleB was transcribed by a run, which
+      // does not make it done.
       store.setState({
         ...initialState,
+        localMode: {
+          ...initialState.localMode,
+          bundles: localBundleAdapter.setAll(
+            [{ ...bundleA, markedDone: true }, bundleB],
+            localBundleAdapter.getInitialState(),
+          ),
+        },
         pipelineQueue: {
           queue: [],
           activeId: null,
           mode: 'idle',
-          runs: { [bundleA.bundleId]: { state: 'done' } },
+          runs: { [bundleB.bundleId]: { state: 'done' } },
         },
       } as unknown as RootState);
       fixture.detectChanges();
@@ -1253,11 +1305,12 @@ describe('BundleListComponent', () => {
       modalService.openModal.mockResolvedValue('yes');
       store.setState({
         ...initialState,
-        pipelineQueue: {
-          queue: [],
-          activeId: null,
-          mode: 'idle',
-          runs: { [bundleA.bundleId]: { state: 'done' } },
+        localMode: {
+          ...initialState.localMode,
+          bundles: localBundleAdapter.setAll(
+            [{ ...bundleA, markedDone: true }, bundleB],
+            localBundleAdapter.getInitialState(),
+          ),
         },
       } as unknown as RootState);
       fixture.detectChanges();

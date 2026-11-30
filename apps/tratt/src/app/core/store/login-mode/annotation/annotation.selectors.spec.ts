@@ -82,7 +82,7 @@ describe('selectSelectedBundleId', () => {
 });
 
 describe('selectAllBundleSummaries', () => {
-  it('returns a summary per bundle with correct selected, awaitingMedia and hasAnnotationContent flags', () => {
+  it('returns a summary per bundle with correct selected, awaitingMedia, hasAnnotationContent and markedDone flags', () => {
     // bundleA: never had audio decoded this session (e.g. restored from IDB
     // at boot per step 2.8, Task 3) -> awaitingMedia true; no transcript at
     // all -> hasAnnotationContent false.
@@ -92,11 +92,13 @@ describe('selectAllBundleSummaries', () => {
       audio: { loaded: false },
     } as any;
     // bundleB: audio decoded this session -> awaitingMedia false; has a
-    // transcribed segment -> hasAnnotationContent true.
+    // transcribed segment -> hasAnnotationContent true; marked done by the
+    // user.
     const bundleB = {
       bundleId: 'bundle-b',
       sessionFile: new SessionFile('b.wav', 2, new Date(), 'audio/wav'),
       audio: { loaded: true },
+      markedDone: true,
       transcript: {
         levels: [{ items: [{ labels: [{ name: 'L', value: 'hej' }] }] }],
       },
@@ -116,6 +118,7 @@ describe('selectAllBundleSummaries', () => {
         selected: false,
         awaitingMedia: true,
         hasAnnotationContent: false,
+        markedDone: false,
       },
       {
         bundleId: 'bundle-b',
@@ -123,6 +126,7 @@ describe('selectAllBundleSummaries', () => {
         selected: true,
         awaitingMedia: false,
         hasAnnotationContent: true,
+        markedDone: true,
       },
     ]);
   });
@@ -167,9 +171,9 @@ describe('transcriptHasContent', () => {
     ).toBe(true);
   });
 
-  // startAnnotation.success normalises the empty seed segment to the
-  // guidelines' break marker; that must still count as "nothing typed",
-  // otherwise the first file's ASR result was discarded as an edit.
+  // Earlier versions rewrote empty segments to the guidelines' break marker
+  // when a session started, so a lone one must still count as "nothing
+  // typed", or such a file's ASR result was discarded as an edit.
   it('treats a segment holding only the break marker as empty', () => {
     const seeded = {
       levels: [{ items: [{ labels: [{ name: 'L', value: '<P>' }] }] }],
@@ -240,16 +244,23 @@ describe('transcriptCoverage', () => {
           level([seg(10, 'a'), seg(20, 'b'), seg(90, ''), seg(100, 'c')]),
         ],
       }),
-    ).toEqual({ withText: 3, segments: 4, fraction: 0.3 });
+    ).toEqual({ notated: 3, segments: 4, fraction: 0.3 });
   });
 
-  it('counts the break marker as no text', () => {
+  // A notated pause is transcribed; only an empty segment is not. A run
+  // writes the break marker wherever it heard no speech, so a transcribed
+  // bundle is fully covered.
+  it('counts the break marker as transcribed, and only empty segments as not', () => {
     expect(
-      transcriptCoverage(
-        { levels: [level([seg(50, '<P>'), seg(100, 'hi')])] },
-        '<P>',
-      ),
-    ).toEqual({ withText: 1, segments: 2, fraction: 0.5 });
+      transcriptCoverage({
+        levels: [level([seg(50, '<P>'), seg(100, 'hi')])],
+      }),
+    ).toEqual({ notated: 2, segments: 2, fraction: 1 });
+    expect(
+      transcriptCoverage({
+        levels: [level([seg(25, '<P>'), seg(50, '  '), seg(100, 'hi')])],
+      }),
+    ).toEqual({ notated: 2, segments: 3, fraction: 0.75 });
   });
 
   it("reads the level's own label, not a Speaker label", () => {
@@ -264,7 +275,7 @@ describe('transcriptCoverage', () => {
       transcriptCoverage({
         levels: [{ name: 'T', type: 'SEGMENT', items: [item] }],
       }),
-    ).toEqual({ withText: 0, segments: 1, fraction: 0 });
+    ).toEqual({ notated: 0, segments: 1, fraction: 0 });
   });
 
   it('reports the level covering the most audio', () => {
@@ -281,6 +292,6 @@ describe('transcriptCoverage', () => {
           })),
         })),
       }),
-    ).toEqual({ withText: 1, segments: 1, fraction: 1 });
+    ).toEqual({ notated: 1, segments: 1, fraction: 1 });
   });
 });

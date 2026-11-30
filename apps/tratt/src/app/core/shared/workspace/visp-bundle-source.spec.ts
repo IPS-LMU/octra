@@ -330,7 +330,7 @@ describe('VispBundleSource against a mock EMU server', () => {
     expect(server.files.get('0000/b1')).toBe(before);
   });
 
-  it('writes the break marker as an empty label and drops undeclared labels', async () => {
+  it('writes the break marker as it is and drops undeclared labels', async () => {
     const { annotation } = await source.loadBundle(ref, 64000);
     const level = annotation as ISegmentLevel;
     level.items[1].labels = [
@@ -339,13 +339,13 @@ describe('VispBundleSource against a mock EMU server', () => {
     ];
     (level.items[1] as any).type = 'item';
     (level.items[1] as any).verified = false;
-    await source.save(ref, level, {}, { breakMarker: '<P>' });
+    await source.save(ref, level, {});
     const saved = JSON.parse(server.files.get('0000/b1')!);
     expect(saved.levels[2].items[1]).toEqual({
       id: 6,
       sampleStart: 32000,
       sampleDur: 31999,
-      labels: [{ name: 'Transcription', value: '' }],
+      labels: [{ name: 'Transcription', value: '<P>' }],
     });
   });
 

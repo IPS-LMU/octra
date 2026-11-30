@@ -829,12 +829,12 @@
       "audio_details_not_attached": "Audio nicht angehängt",
       "audio_details_pending": "Audiodetails erscheinen, sobald das Audio geladen ist",
       "coverage": {
-        "none": "Noch kein Text",
-        "partial": "{{withText}} von {{segments}} Segmenten haben Text · {{percent}} % des Audios",
-        "done_visp": "Als fertig markiert",
-        "done_run": "Transkribiert",
+        "none": "Noch nicht transkribiert",
+        "partial": "{{notated}} von {{segments}} Segmenten transkribiert · {{percent}} % des Audios",
+        "done": "Als fertig markiert",
         "mark_done": "Fertig",
         "mark_done_hint": "Klicken, um als fertig zu markieren (die Projektleitung sieht das in Visp)",
+        "mark_done_hint_local": "Klicken, um als fertig zu markieren",
         "unmark_done_hint": "Klicken, um als nicht fertig zu markieren"
       },
       "reattach_hint": "Tratt speichert deine Transkripte in diesem Browser, aber nicht die Audiodateien. Nach dem Neuladen fehlt das Audio: hänge dieselbe Datei erneut an, um weiterzuarbeiten."

@@ -2,9 +2,9 @@ import { ISegmentLevel } from '@tratt/annotation';
 import {
   allowedLabelNames,
   extractOwnedLevel,
-  spliceOwnedLevel,
   hasContent,
   ownedLevelKey,
+  spliceOwnedLevel,
   toPlainOwnedLevel,
 } from './emu-annotation-splice';
 
@@ -29,7 +29,10 @@ describe('allowedLabelNames', () => {
         {
           name: 'Transcription',
           type: 'SEGMENT',
-          attributeDefinitions: [{ name: 'Transcription' }, { name: 'Speaker' }],
+          attributeDefinitions: [
+            { name: 'Transcription' },
+            { name: 'Speaker' },
+          ],
         },
         { name: 'Phonetic', type: 'SEGMENT' },
       ],
@@ -43,25 +46,29 @@ describe('allowedLabelNames', () => {
 });
 
 describe('toPlainOwnedLevel', () => {
-  it('drops serializer fields and maps the break marker to an empty label', () => {
-    const edited = level([[1, 0, 100, '<P>']]);
+  // The break marker is a notated pause, an empty label a segment nobody
+  // has transcribed: VISP stores the two apart.
+  it('drops serializer fields and keeps the break marker as it is', () => {
+    const edited = level([
+      [1, 0, 100, '<P>'],
+      [2, 100, 100, ''],
+    ]);
     (edited.items[0] as any).type = 'item';
     (edited.items[0] as any).verified = false;
-    expect(toPlainOwnedLevel(edited, { breakMarker: '<P>' }).items).toEqual([
+    expect(toPlainOwnedLevel(edited).items).toEqual([
       {
         id: 1,
         sampleStart: 0,
         sampleDur: 100,
+        labels: [{ name: 'Transcription', value: '<P>' }],
+      },
+      {
+        id: 2,
+        sampleStart: 100,
+        sampleDur: 100,
         labels: [{ name: 'Transcription', value: '' }],
       },
     ]);
-  });
-
-  it('keeps a marker inside real text', () => {
-    const plain = toPlainOwnedLevel(level([[1, 0, 100, 'yes <P> no']]), {
-      breakMarker: '<P>',
-    });
-    expect(plain.items[0].labels[0].value).toBe('yes <P> no');
   });
 
   it('keeps declared extra labels and names the text label after the level', () => {

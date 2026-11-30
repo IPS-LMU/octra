@@ -88,6 +88,16 @@ export class LoginModeActions extends AnnotationActions {
   );
 
   /**
+   * The user marks a bundle done, or not done (the bundle list's coverage
+   * ring, offline). Explicitly bundle-scoped like setBundleTranscript: the
+   * row clicked is rarely the selected bundle.
+   */
+  static setBundleDone = createAction(
+    'annotation Set bundle done',
+    props<{ mode: LoginMode; bundleId: string; done: boolean }>(),
+  );
+
+  /**
    * Bulk-removes bundles from the local collection (BundleListComponent's
    * "remove" bulk action). The reducer guarantees the collection never ends
    * up empty — see its own comment.

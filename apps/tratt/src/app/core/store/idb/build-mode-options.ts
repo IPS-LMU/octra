@@ -52,5 +52,6 @@ export function buildModeOptions(
         }
       : undefined,
     ...(runState !== undefined ? { runState } : {}),
+    ...(modeState.markedDone ? { markedDone: true } : {}),
   };
 }

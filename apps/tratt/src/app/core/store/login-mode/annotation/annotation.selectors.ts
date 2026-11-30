@@ -42,20 +42,21 @@ export const selectAllBundleSummaries = createSelector(
         b.transcript,
         breakMarkerCodeOf(b.guidelines),
       ),
-      coverage: transcriptCoverage(
-        b.transcript,
-        breakMarkerCodeOf(b.guidelines),
-      ),
+      coverage: transcriptCoverage(b.transcript),
+      markedDone: b.markedDone === true,
     })),
 );
 
-/** How much of a bundle's audio its transcript covers with text. */
+/** How much of a bundle's audio its transcript has notated. */
 export interface TranscriptCoverage {
-  /** Segments holding text (not empty, not just the break marker). */
-  withText: number;
+  /**
+   * Segments holding any notation: text, or the break marker for a pause.
+   * Only empty segments are not transcribed yet.
+   */
+  notated: number;
   /** All segments of the tier. */
   segments: number;
-  /** Share of the audio, 0–1, lying in segments that hold text. */
+  /** Share of the audio, 0–1, lying in notated segments. */
   fraction: number;
 }
 
@@ -72,26 +73,28 @@ interface TextLevels {
 }
 
 /**
- * A segment's text: the label named after its tier, else the first one that
- * is not a Speaker label (as the VISP save writes it). Empty and break-marker
- * values are no text, as in {@link transcriptHasContent}.
+ * Whether a segment holds any notation. Its text label is the one named
+ * after its tier, else the first one that is not a Speaker label (as the VISP
+ * save writes it). The break marker counts: it is a pause someone (or a
+ * transcription run) notated, unlike an empty segment.
  */
-function segmentText(
+function isNotated(
   item: { labels?: { name?: string; value?: string }[] },
   tierName: string | undefined,
-  breakMarkerCode: string | undefined,
-): string | undefined {
+): boolean {
   const labels = item.labels ?? [];
   const text = (
     labels.find((l) => l.name === tierName) ??
     labels.find((l) => l.name !== 'Speaker')
   )?.value?.trim();
-  return text && text !== breakMarkerCode ? text : undefined;
+  return !!text;
 }
 
 /**
- * Coverage of the segment tier that covers the most audio with text, or
- * `undefined` when there is no segment tier with segments.
+ * Coverage of the segment tier that has the most audio notated, or
+ * `undefined` when there is no segment tier with segments. A transcription
+ * run notates every segment (the break marker where it heard no speech), so
+ * a transcribed bundle is at 100%.
  *
  * Measured by duration rather than by counting segments, so one long
  * untranscribed stretch does not read as nearly done. Segment tiers cover the
@@ -100,7 +103,6 @@ function segmentText(
  */
 export function transcriptCoverage(
   transcript: TextLevels | undefined,
-  breakMarkerCode?: string,
 ): TranscriptCoverage | undefined {
   let best: TranscriptCoverage | undefined;
   for (const level of transcript?.levels ?? []) {
@@ -108,25 +110,24 @@ export function transcriptCoverage(
     const total = level.items[level.items.length - 1].time?.samples ?? 0;
     let start = 0;
     let covered = 0;
-    let withText = 0;
+    let notated = 0;
     for (const item of level.items) {
       const end = item.time?.samples ?? start;
-      if (segmentText(item, level.name, breakMarkerCode)) {
-        withText++;
+      if (isNotated(item, level.name)) {
+        notated++;
         covered += Math.max(0, end - start);
       }
       start = end;
     }
     const candidate: TranscriptCoverage = {
-      withText,
+      notated,
       segments: level.items.length,
       fraction: total > 0 ? Math.min(1, covered / total) : 0,
     };
     if (
       !best ||
       candidate.fraction > best.fraction ||
-      (candidate.fraction === best.fraction &&
-        candidate.withText > best.withText)
+      (candidate.fraction === best.fraction && candidate.notated > best.notated)
     ) {
       best = candidate;
     }
@@ -155,9 +156,9 @@ export function breakMarkerCodeOf(
  * from the "Transcribe N file(s)" button. Content = any label with text, or
  * more than one item in a level (boundaries the user placed by hand).
  *
- * `breakMarkerCode`: once guidelines are loaded, empty segments are
- * normalised to the break marker (startAnnotation.success), so a lone
- * segment holding only that marker is just as empty.
+ * `breakMarkerCode`: a lone segment holding only the break marker is
+ * treated as empty too: earlier Tratt versions rewrote empty segments to it
+ * when a session started, so such a segment may never have been touched.
  */
 export function transcriptHasContent(
   transcript:

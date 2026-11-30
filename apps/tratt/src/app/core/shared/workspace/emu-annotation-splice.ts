@@ -45,27 +45,23 @@ export function allowedLabelNames(
  * An edited owned level (TRATT convention) as plain EMU-shaped data:
  * - only `id`, `sampleStart`, `sampleDur` and `labels` per item (TRATT's
  *   serializer adds `type` and `verified`);
- * - TRATT's break marker on its own means "empty segment" (TRATT normalises
- *   empty segments to it when guidelines load), so it is written as '';
+ * - label values as they are: TRATT's break marker is a notated pause and is
+ *   stored as such, while '' is a segment nobody has transcribed yet;
  * - only labels EMU declares for the level are kept. The level's own text
  *   label is always present, named after the level.
  */
 export function toPlainOwnedLevel(
   level: ISegmentLevel,
-  options: { allowedLabels?: string[]; breakMarker?: string } = {},
+  options: { allowedLabels?: string[] } = {},
 ): ISegmentLevel {
   const allowed = new Set(options.allowedLabels ?? [level.name]);
-  const marker = options.breakMarker;
   return {
     name: level.name,
     type: level.type,
     items: level.items.map((item) => {
       const labels = (item.labels ?? []).map((l) => ({
         name: l.name,
-        value:
-          marker !== undefined && (l.value ?? '').trim() === marker
-            ? ''
-            : (l.value ?? ''),
+        value: l.value ?? '',
       }));
       // The text label: the one named after the level, else the first one
       // that is not a speaker label (e.g. a placeholder name).

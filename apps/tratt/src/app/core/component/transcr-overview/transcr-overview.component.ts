@@ -189,6 +189,22 @@ export class TranscrOverviewComponent implements OnInit, OnDestroy, OnChanges {
       : 0;
   }
 
+  /**
+   * Draft (not yet verified) units: ASR text and ASR-detected pauses.
+   * `pause` counts units holding only the break marker.
+   */
+  public get drafts(): { text: number; pause: number } {
+    const code = this.annotationStoreService.breakMarker?.code ?? '<P>';
+    const result = { text: 0, pause: 0 };
+    for (const seg of this.shownSegments) {
+      const text = seg.transcription.text.trim();
+      if (seg.verified || text === '') continue;
+      if (text === code) result.pause++;
+      else result.text++;
+    }
+    return result;
+  }
+
   public get foundErrors(): number {
     return sum(this.validationErrors.map((a) => a.errors));
   }

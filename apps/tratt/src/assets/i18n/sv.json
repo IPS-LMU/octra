@@ -704,7 +704,9 @@
     "previous": "tidigare transkriptionsenhet",
     "total": "Totalt transkriptionsenheter",
     "transcribed": "Transkriberade enheter",
-    "with breaks": "Tysta transkriptionsenheter"
+    "with breaks": "Tysta transkriptionsenheter",
+    "unverified pauses": "Overifierade pauser",
+    "unverified text": "Overifierade textenheter"
   },
   "send error": "Ett fel uppstod. Vänligen ladda om denna sida och försök igen!",
   "settings": {

@@ -1,4 +1,5 @@
 @if (annotationStoreService) {
+  @let draft = drafts;
   <h4>{{ 'g.statistics' | transloco }}</h4>
   <table id="statistics" class="table table-bordered">
     <thead>
@@ -6,7 +7,12 @@
         <th>{{ 'segments.total' | transloco }}</th>
         <th>{{ 'segments.transcribed' | transloco }}</th>
         <th>{{ 'segments.with breaks' | transloco }}</th>
-        <th>{{ 'segments.not transcribed' | transloco }}</th>
+        @if (draft.text + draft.pause > 0) {
+          <th>{{ 'segments.unverified text' | transloco }}</th>
+          <th>{{ 'segments.unverified pauses' | transloco }}</th>
+        } @else {
+          <th>{{ 'segments.not transcribed' | transloco }}</th>
+        }
       </tr>
     </thead>
     <tbody>
@@ -14,11 +20,16 @@
         <td>{{ numberOfSegments }}</td>
         <td class="tratt-state-success">{{ transcrSegments }}</td>
         <td class="tratt-state-info">{{ pauseSegments }}</td>
-        <td class="tratt-state-danger">
-          <b
-            ><u>{{ emptySegments }}</u></b
-          >
-        </td>
+        @if (draft.text + draft.pause > 0) {
+          <td style="color: var(--tratt-next)">{{ draft.text }}</td>
+          <td style="color: var(--tratt-next)">{{ draft.pause }}</td>
+        } @else {
+          <td class="tratt-state-danger">
+            <b
+              ><u>{{ emptySegments }}</u></b
+            >
+          </td>
+        }
       </tr>
     </tbody>
   </table>
@@ -367,11 +378,7 @@
                     }"
                   ></tratt-validation-popover>
                   <p>
-                    @if (
-                      segment.transcription.text.trim() !== '' &&
-                      segment.transcription.text.trim() !==
-                        annotationStoreService.breakMarker?.code
-                    ) {
+                    @if (segment.transcription.text.trim() !== '') {
                       <span
                         class="verification-marker"
                         [style.color]="

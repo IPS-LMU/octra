@@ -1,4 +1,5 @@
 import { Injectable, NgZone, OnDestroy } from '@angular/core';
+import { DEFAULT_BREAK_MARKER_CODE as PAUSE_MARKER } from './local-transcription-finalization';
 import { OAnnotJSON, OLabel, OSegment, OSegmentLevel } from '@tratt/annotation';
 import { getEnglishLanguageLabel } from '@tratt/utilities';
 import { Observable, Subject } from 'rxjs';
@@ -258,7 +259,11 @@ export class LocalTranslationService implements OnDestroy {
     }
 
     const sourceTexts = sourceLevel.items.map(
-      (item) => item.labels?.[0]?.value ?? '',
+      (item) => {
+        const text = item.labels?.[0]?.value ?? '';
+        // Pauses are not translated; appendTranslatedLevel copies them over.
+        return text === PAUSE_MARKER ? '' : text;
+      },
     );
 
     return this.runWorker(sourceTexts, options, (translated, subject) => {
@@ -488,7 +493,8 @@ export class LocalTranslationService implements OnDestroy {
 
     const targetItems = sourceLevel.items.map((item, idx) => {
       const tr = translated.find((t) => t.id === idx);
-      const text = tr?.text ?? '';
+      const isPause = item.labels?.[0]?.value === PAUSE_MARKER;
+      const text = isPause ? PAUSE_MARKER : (tr?.text ?? '');
       const labels: OLabel[] = [new OLabel(uniqueTargetName, text)];
       labels.push(...extraLabelsOf(item));
       // Machine translation is automatically produced text: non-verified

@@ -145,4 +145,37 @@ describe('finalizeTranscriptionAnnotJson', () => {
 
     expect(level.items.map((item) => item.verified)).toEqual([false, false]);
   });
+
+  it('turns gaps into unverified <P> units and absorbs gaps under 100 ms', () => {
+    const annotJson = new OAnnotJSON('audio.wav', 'audio', 16000, []);
+    const L = (t: string) => [new OLabel('OCTRA_1', t)];
+    annotJson.levels = [
+      new OSegmentLevel('OCTRA_1', [
+        new OSegment(1, 0, 16000, L('')), // leading pause
+        new OSegment(2, 16000, 16000, L('Hello')),
+        new OSegment(3, 32000, 800, L('')), // 50 ms: absorbed
+        new OSegment(4, 32800, 16000, L('World')),
+        new OSegment(5, 48800, 16000, L('')), // trailing pause
+      ]),
+    ];
+
+    const level = finalizeTranscriptionAnnotJson(annotJson, {
+      defaultLevelName: 'Default tier',
+    }).levels[0] as OSegmentLevel<OSegment>;
+
+    expect(level.items.map((i) => i.labels[0].value)).toEqual([
+      '<P>',
+      'Hello',
+      'World',
+      '<P>',
+    ]);
+    expect(level.items[1].sampleDur).toBe(16800);
+    expect(level.items.map((i) => i.verified)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(level.items.map((i) => i.id)).toEqual([1, 2, 3, 4]);
+  });
 });

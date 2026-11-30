@@ -672,7 +672,9 @@
     "previous": "vorherige Transkriptionseinheit",
     "total": "Transkriptionseinheiten insgesamt",
     "transcribed": "Einheiten transkribiert",
-    "with breaks": "Einheiten mit Pausen"
+    "with breaks": "Einheiten mit Pausen",
+    "unverified pauses": "Ungeprüfte Pausen",
+    "unverified text": "Ungeprüfte Texteinheiten"
   },
   "send error": "Es ist ein Fehler aufgetreten. Lade diese Seite mit ihrem Browser noch einmal und versuche es erneut",
   "settings": {

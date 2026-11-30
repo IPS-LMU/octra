@@ -768,7 +768,9 @@
     "previous": "previous transcription unit",
     "total": "Total transcription units",
     "transcribed": "Transcribed units",
-    "with breaks": "Silent transcription units"
+    "with breaks": "Silent transcription units",
+    "unverified pauses": "Unverified pauses",
+    "unverified text": "Unverified text units"
   },
   "send error": "An error occurred. Please reload this page and try again!",
   "settings": {

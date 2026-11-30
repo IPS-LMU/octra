@@ -5,6 +5,39 @@ import {
   SpeakerTurn,
 } from './local-diarization.service';
 
+/** A silent gap shorter than this is absorbed by the unit before it (ms). */
+export const MIN_PAUSE_MS = 100;
+
+/**
+ * Merges empty gap units shorter than {@link MIN_PAUSE_MS} into the unit
+ * before them, so rounding-level gaps do not become `<P>` units. Leading and
+ * trailing gaps are kept (they become pauses).
+ */
+function absorbShortGaps(
+  level: OSegmentLevel<OSegment>,
+  sampleRate: number,
+): void {
+  const minSamples = (MIN_PAUSE_MS / 1000) * sampleRate;
+  const isEmpty = (item: OSegment) =>
+    item.labels.find((l) => l.name !== 'Speaker')?.value.trim() === '';
+  const items: OSegment[] = [];
+  level.items.forEach((item, i) => {
+    const prev = items[items.length - 1];
+    if (
+      prev &&
+      i < level.items.length - 1 &&
+      isEmpty(item) &&
+      item.sampleDur < minSamples
+    ) {
+      prev.sampleDur += item.sampleDur;
+    } else {
+      items.push(item);
+    }
+  });
+  level.items = items;
+  items.forEach((item, i) => (item.id = i + 1));
+}
+
 export interface TranscriptionFinalizationOptions {
   speakerTurns?: SpeakerTurn[];
   /** Localized tier name (follows the UI language). */
@@ -23,6 +56,12 @@ export function finalizeTranscriptionAnnotJson(
   options: TranscriptionFinalizationOptions,
 ): OAnnotJSON {
   renamePlaceholderLevels(annotJson, options.defaultLevelName);
+
+  for (const level of annotJson.levels ?? []) {
+    if (level instanceof OSegmentLevel) {
+      absorbShortGaps(level as OSegmentLevel<OSegment>, annotJson.sampleRate);
+    }
+  }
 
   const result = options.speakerTurns?.length
     ? applySpeakerTurnsToAnnotJson(annotJson, options.speakerTurns)

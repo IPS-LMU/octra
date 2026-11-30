@@ -221,6 +221,7 @@
     "very good intelligible": "very good intelligibility"
   },
   "g": {
+    "tratt_version": "Tratt version {{version}}",
     "File extension": "File extension",
     "Format": "Format",
     "Language": "Language",

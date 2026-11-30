@@ -126,6 +126,7 @@
     "very good intelligible": "comprensibilità molto buona"
   },
   "g": {
+    "tratt_version": "Versione di Tratt {{version}}",
     "File extension": "Estensione file",
     "Format": "Formato",
     "Language": "Lingua",

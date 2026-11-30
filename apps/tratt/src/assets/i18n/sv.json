@@ -221,6 +221,7 @@
     "very good intelligible": "mycket god förståelighet"
   },
   "g": {
+    "tratt_version": "Tratt version {{version}}",
     "File extension": "Filnamnstillägg",
     "Format": "Format",
     "Language": "Språk",

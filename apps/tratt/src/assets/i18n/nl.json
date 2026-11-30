@@ -126,6 +126,7 @@
     "very good intelligible": "zeer goede verstaanbaarheid"
   },
   "g": {
+    "tratt_version": "Tratt-versie {{version}}",
     "File extension": "Bestandsextensie",
     "Format": "Formaat",
     "Language": "Taal",

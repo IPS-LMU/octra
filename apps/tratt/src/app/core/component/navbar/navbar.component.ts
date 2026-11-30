@@ -34,6 +34,7 @@ import {
 } from '@tratt/annotation';
 import { TrattComponentsModule } from '@tratt/ngx-components';
 import { TimespanPipe } from '@tratt/ngx-utilities';
+import { BUILD_INFO } from '../../../build-info';
 import { environment } from '../../../../environments/environment';
 import { AppInfo } from '../../../app.info';
 import { editorComponents } from '../../../editors/components';
@@ -110,6 +111,7 @@ export class NavigationComponent extends DefaultComponent implements OnInit {
 
   isCollapsed = true;
   localOnly = false;
+  readonly version = BUILD_INFO.version;
 
   public get environment(): any {
     return environment;

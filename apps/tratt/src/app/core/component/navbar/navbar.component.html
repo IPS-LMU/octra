@@ -12,6 +12,7 @@
       @if (appStorage.useMode !== LoginMode.URL) {
         <a
           class="navbar-brand tratt-header__brand"
+          [title]="'g.tratt_version' | transloco: { version: version }"
           routerLink="/"
           [queryParamsHandling]="'merge'"
         >

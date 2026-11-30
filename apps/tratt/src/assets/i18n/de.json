@@ -219,6 +219,7 @@
     "very good intelligible": "sehr gut verständlich"
   },
   "g": {
+    "tratt_version": "Tratt-Version {{version}}",
     "File extension": "Dateiendung",
     "Format": "Format",
     "Language": "Sprache",

@@ -126,6 +126,7 @@
     "very good intelligible": "매우 잘 알아볼 수 있음"
   },
   "g": {
+    "tratt_version": "Tratt 버전 {{version}}",
     "File extension": "파일 확장",
     "Format": "파일 형식",
     "Language": "언어",

@@ -126,6 +126,7 @@
     "very good intelligible": "听得很清楚"
   },
   "g": {
+    "tratt_version": "Tratt 版本 {{version}}",
     "File extension": "文件后缀",
     "Format": "格式",
     "Language": "语言",

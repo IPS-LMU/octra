@@ -15,6 +15,11 @@ describe('NavigationComponent header shell', () => {
     expect(html).not.toContain("'/local'");
   });
 
+  it('logo shows the Tratt version as a localized title', () => {
+    expect(html).toContain("'g.tratt_version' | transloco: { version: version }");
+    expect(ts).toContain('BUILD_INFO.version');
+  });
+
   it('uses the profile header, logo and centre slot', () => {
     expect(html).toContain('tratt-header');
     expect(html).toContain('<tratt-logo [tagline]="true" />');

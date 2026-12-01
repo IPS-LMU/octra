@@ -39,6 +39,7 @@ import {
   padSegmentLevels,
   pairingName,
   sameBasename,
+  segmentTimesError,
   transcriptBasename,
 } from './transcript-pairing';
 
@@ -840,6 +841,14 @@ export class TrattDropzoneService {
         continue;
       }
       if (result?.annotjson && !result.error) {
+        const timeError =
+          converter.name === 'AnnotJSON'
+            ? segmentTimesError(result.annotjson, audio.duration ?? 0)
+            : '';
+        if (timeError) {
+          entry.error = timeError;
+          return undefined;
+        }
         padSegmentLevels(result.annotjson, audio.duration!);
         renamePlaceholderLevels(result.annotjson, this.defaultLevelName());
         return result.annotjson;
@@ -861,6 +870,25 @@ export class TrattDropzoneService {
     converter: Converter,
     importResult?: ImportResult,
   ) => {
+    // A dropped native transcript that breaks TRATT's own time invariants is
+    // refused here, where a row can name the item; `padSegmentLevels` would
+    // only invent filler units out of it. Saving/loading must not refuse it.
+    if (
+      converter.name === 'AnnotJSON' &&
+      this._oaudiofile &&
+      importResult?.annotjson &&
+      !importResult.error
+    ) {
+      const timeError = segmentTimesError(
+        importResult.annotjson,
+        this._oaudiofile.duration ?? 0,
+      );
+      if (timeError) {
+        // The else-branch below already renders a set `error` as an invalid row.
+        importResult.annotjson = undefined;
+        importResult.error = timeError;
+      }
+    }
     if (
       this._oaudiofile !== undefined &&
       importResult !== undefined &&

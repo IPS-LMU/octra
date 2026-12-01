@@ -55,6 +55,53 @@ export function sameBasename(a: string, b: string): boolean {
 }
 
 /**
+ * TRATT's own `_annot.json` writers always emit units that start where the
+ * previous one ended and stay inside the recording, so a dropped file that
+ * breaks that is broken: `padSegmentLevels` below would turn its times into
+ * invented filler units that every export then prints. Refusing the drop lets
+ * the row name the tier and the item instead. Two deliberate limits: only the
+ * native container is checked (an overlapping turn is legal in ELAN/SRT/VTT,
+ * where the same content is repaired rather than refused), and only here, on
+ * the path where a human picked the file — reloading saved work must not be
+ * refused for the same shape (`isValidAnnotation` deserializes instead, and
+ * `TrattAnnotation.serialize()` repairs it). Returns '' when the times work.
+ */
+export function segmentTimesError(
+  annotjson: OAnnotJSON,
+  durationSamples: number,
+): string {
+  // Nothing has been typed by JSON.parse at this point.
+  const isTime = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  for (const level of Array.isArray(annotjson.levels) ? annotjson.levels : []) {
+    if (level?.type !== AnnotationLevelType.SEGMENT) {
+      continue;
+    }
+    const items = ((level as OSegmentLevel<OSegment>).items ?? []) as {
+      id?: number;
+      sampleStart?: unknown;
+      sampleDur?: unknown;
+    }[];
+    let previousEnd = 0;
+    for (const [i, item] of items.entries()) {
+      const { id, sampleStart, sampleDur } = item ?? {};
+      const where = `level "${level.name}", item ${id ?? i + 1}`;
+      if (!isTime(sampleStart) || !isTime(sampleDur)) {
+        return `Invalid segment times: ${where} — sampleStart ${sampleStart} / sampleDur ${sampleDur} must be numbers >= 0.`;
+      }
+      if (sampleStart < previousEnd) {
+        return `Invalid segment times: ${where} — starts at ${sampleStart}, before the previous unit ends at ${previousEnd}.`;
+      }
+      if (durationSamples > 0 && sampleStart > durationSamples) {
+        return `Invalid segment times: ${where} — starts at ${sampleStart}, past the end of the audio (${durationSamples} samples).`;
+      }
+      previousEnd = sampleStart + sampleDur;
+    }
+  }
+  return '';
+}
+
+/**
  * Makes every segment level of an imported transcript span the whole
  * recording: an empty segment before a first segment that doesn't start at
  * 0, and one after a last segment that ends before the audio does; a last

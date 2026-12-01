@@ -128,6 +128,7 @@
     "delete file": "Datei löschen",
     "open import options": "Importoptionen öffnen",
     "file format not supported": "Dateiformat wird nicht unterstützt.",
+    "invalid transcript": "Das Transkript konnte nicht gelesen werden: {{error}}",
     "file names not same": "Der Dateiname des Transkripts stimmt nicht mit dem der Audiodatei überein.",
     "file too large": "Die Datei überschreitet die maximal zulässige Größe von {{maxSize}} MB.",
     "invalid file type": "Dieser Dateityp wird nicht unterstützt.",

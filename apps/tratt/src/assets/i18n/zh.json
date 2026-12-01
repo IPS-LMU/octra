@@ -41,6 +41,7 @@
     "delete file": "删除文件",
     "open import options": "打开导入选项",
     "file format not supported": "不支持该文件格式。",
+    "invalid transcript": "无法读取转写文件：{{error}}",
     "file names not same": "转写文件名与音频文件名不一致。",
     "file too large": "文件超过允许的最大大小 {{maxSize}} MB。",
     "invalid file type": "不支持此文件类型。",

@@ -132,6 +132,7 @@
     "invalid archive": "Could not read the archive: {{error}}",
     "invalid file type": "This file type is not supported.",
     "file format not supported": "File format not supported.",
+    "invalid transcript": "Could not read the transcript: {{error}}",
     "file names not same": "Transcript filename does not match the audio filename.",
     "file too large": "File exceeds the maximum allowed size of {{maxSize}} MB.",
     "delete file": "Delete file",

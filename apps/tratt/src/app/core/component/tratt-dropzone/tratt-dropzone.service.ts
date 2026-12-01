@@ -771,13 +771,27 @@ export class TrattDropzoneService {
             audio = listed;
           }
 
-          const annotjson = await this.importPairedTranscript(entry, audio);
-          if (annotjson) {
-            entry.annotation = annotjson;
-            entry.pairedBasename = name;
-            entry.status = 'valid';
-          } else {
+          try {
+            const annotjson = await this.importPairedTranscript(entry, audio);
+            if (annotjson) {
+              entry.annotation = annotjson;
+              entry.pairedBasename = name;
+              entry.status = 'valid';
+            } else {
+              entry.status = 'invalid';
+            }
+          } catch (e) {
+            // A structurally broken transcript (e.g. a SEGMENT level with no
+            // `items`) throws inside the import / padSegmentLevels. Without
+            // this catch the exception leaves pairTranscripts (and its
+            // updateStatistics) through the `finally`, so this row keeps its
+            // "waiting" spinner and every later row of the drop is never
+            // paired at all.
             entry.status = 'invalid';
+            entry.error = this.translocoService.translate(
+              'dropzone.invalid transcript',
+              { error: e instanceof Error ? e.message : String(e) },
+            );
           }
         }
       } while (this.pairAgain);

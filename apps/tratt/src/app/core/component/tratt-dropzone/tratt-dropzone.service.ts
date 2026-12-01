@@ -879,7 +879,20 @@ export class TrattDropzoneService {
           'dropzone.file names not same',
         );
       }
-      padSegmentLevels(importResult.annotjson, this._oaudiofile.duration!);
+      try {
+        padSegmentLevels(importResult.annotjson, this._oaudiofile.duration!);
+      } catch (e) {
+        // Malformed level (e.g. SEGMENT level without `items`): reject the
+        // file instead of throwing out of the import callback.
+        fileProgress.status = 'invalid';
+        fileProgress.error = this.translocoService.translate(
+          'dropzone.invalid transcript',
+          { error: e instanceof Error ? e.message : String(e) },
+        );
+        this._oannotation = undefined;
+        this.updateStatistics();
+        return;
+      }
       renamePlaceholderLevels(importResult.annotjson, this.defaultLevelName());
       this._oannotation = importResult.annotjson;
       fileProgress.status = 'valid';

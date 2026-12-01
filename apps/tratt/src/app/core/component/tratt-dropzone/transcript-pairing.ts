@@ -106,22 +106,36 @@ export function segmentTimesError(
  * recording: an empty segment before a first segment that doesn't start at
  * 0, and one after a last segment that ends before the audio does; a last
  * segment that runs past the audio ends with it. Mutates `annotjson`.
+ *
+ * Renumbering to 1..n would retarget `links` (fromID/toID, no level qualifier),
+ * so a file that carries links keeps its ids and the pads get fresh ones above
+ * the highest id in use.
  */
 export function padSegmentLevels(
   annotjson: OAnnotJSON,
   durationSamples: number,
 ): void {
+  const keepSourceIds = (annotjson.links?.length ?? 0) > 0;
+  let nextId =
+    Math.max(
+      0,
+      ...annotjson.levels.flatMap(
+        (lvl) => (lvl as OSegmentLevel<OSegment>).items?.map((i) => i.id) ?? [],
+      ),
+    ) + 1;
+
   for (const lvl of annotjson.levels) {
     if (lvl.type !== AnnotationLevelType.SEGMENT) {
       continue;
     }
     const level = lvl as OSegmentLevel<OSegment>;
+
     if (level.items.length === 0) {
       continue;
     }
     if (level.items[0].sampleStart !== 0) {
       level.items = [
-        new OSegment(0, 0, level.items[0].sampleStart!, [
+        new OSegment(nextId++, 0, level.items[0].sampleStart!, [
           new OLabel(level.name, ''),
         ]),
         ...level.items.map(
@@ -135,14 +149,18 @@ export function padSegmentLevels(
             ),
         ),
       ];
-      level.items.forEach((item, i) => (item.id = i + 1));
+      if (!keepSourceIds) {
+        level.items.forEach((item, i) => (item.id = i + 1));
+      }
     }
 
     const last = level.items[level.items.length - 1];
     const end = last.sampleStart! + last.sampleDur!;
     if (end < durationSamples) {
+      const padId = keepSourceIds ? nextId : last.id + 1;
+      nextId = Math.max(nextId, padId) + 1;
       level.items.push(
-        new OSegment(last.id + 1, end, durationSamples - end, [
+        new OSegment(padId, end, durationSamples - end, [
           new OLabel(level.name, ''),
         ]),
       );

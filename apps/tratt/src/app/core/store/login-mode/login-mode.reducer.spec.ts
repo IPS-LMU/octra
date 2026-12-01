@@ -1014,3 +1014,42 @@ describe('LoginModeReducers — session scope is shared across bundles', () => {
     ).toBe('only here');
   });
 });
+
+describe('LoginModeReducers — undo covers translation tiers', () => {
+  it('UNDO after addTranslatedLevel removes only the translated tier', () => {
+    const reducer = new LoginModeReducers(LoginMode.LOCAL).create();
+    let state = reducer(undefined, {
+      type: '@@INIT',
+    } as any) as unknown as LocalBundleCollectionState;
+    state = reducer(
+      state as any,
+      AnnotationActions.addAnnotationLevel.do({
+        levelType: AnnotationLevelType.SEGMENT,
+        audioDuration: new SampleUnit(48000, 48000),
+        mode: LoginMode.LOCAL,
+      }),
+    ) as unknown as LocalBundleCollectionState;
+    const sourceId =
+      state.bundles.entities[DEFAULT_BUNDLE_ID]!.transcript.levels[0].id;
+
+    state = reducer(
+      state as any,
+      AnnotationActions.addTranslatedLevel.do({
+        sourceLevelId: sourceId,
+        targetLanguageLabel: 'English',
+        mode: LoginMode.LOCAL,
+      }),
+    ) as unknown as LocalBundleCollectionState;
+    expect(
+      state.bundles.entities[DEFAULT_BUNDLE_ID]?.transcript.levels.length,
+    ).toBe(2);
+
+    state = reducer(
+      state as any,
+      { type: 'UNDO' } as any,
+    ) as unknown as LocalBundleCollectionState;
+    expect(
+      state.bundles.entities[DEFAULT_BUNDLE_ID]?.transcript.levels.length,
+    ).toBe(1);
+  });
+});

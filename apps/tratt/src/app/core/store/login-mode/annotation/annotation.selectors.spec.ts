@@ -208,11 +208,11 @@ describe('breakMarkerCodeOf', () => {
     ).toBe('<P>');
   });
 
-  it('is undefined without guidelines or a break marker', () => {
-    expect(breakMarkerCodeOf(undefined)).toBeUndefined();
+  it('falls back to <P> without guidelines or a break marker', () => {
+    expect(breakMarkerCodeOf(undefined)).toBe('<P>');
     expect(
       breakMarkerCodeOf({ selected: { json: { markers: [] } } } as any),
-    ).toBeUndefined();
+    ).toBe('<P>');
   });
 });
 

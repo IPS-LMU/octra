@@ -1,4 +1,5 @@
 import { createFeatureSelector, createSelector } from '@ngrx/store';
+import { DEFAULT_BREAK_MARKER_CODE } from '../../../shared/service/local-transcription-finalization';
 import { selectMode } from '../../application/application.selectors';
 import { LoginMode } from '../../index';
 import { AnnotationState } from './index';
@@ -135,15 +136,21 @@ export function transcriptCoverage(
   return best;
 }
 
-/** The guidelines' break ("silence") marker code, e.g. `<P>`, if any. */
+/**
+ * The guidelines' break ("silence") marker code, e.g. `<P>`. Guidelines
+ * without one (e.g. German) fall back to `<P>`: the pause pipeline writes it
+ * unconditionally.
+ */
 export function breakMarkerCodeOf(
   guidelines: { selected?: { json?: unknown } } | undefined,
-): string | undefined {
+): string {
   const markers = (
     guidelines?.selected?.json as
       { markers?: { type?: string; code?: string }[] } | undefined
   )?.markers;
-  return markers?.find((m) => m.type === 'break')?.code;
+  return (
+    markers?.find((m) => m.type === 'break')?.code ?? DEFAULT_BREAK_MARKER_CODE
+  );
 }
 
 /**

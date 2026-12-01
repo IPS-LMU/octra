@@ -1,5 +1,4 @@
 import { Injectable, NgZone, OnDestroy } from '@angular/core';
-import { DEFAULT_BREAK_MARKER_CODE as PAUSE_MARKER } from './local-transcription-finalization';
 import { OAnnotJSON, OLabel, OSegment, OSegmentLevel } from '@tratt/annotation';
 import { getEnglishLanguageLabel } from '@tratt/utilities';
 import { Observable, Subject } from 'rxjs';
@@ -10,6 +9,10 @@ import type {
   TWorkerOutMessage,
   WorkerTranslateMessage,
 } from '../../workers/translation.worker';
+import {
+  isPauseValue,
+  DEFAULT_BREAK_MARKER_CODE as PAUSE_MARKER,
+} from './local-transcription-finalization';
 
 export interface TranslationDownloadProgress {
   type: 'download-progress';
@@ -258,13 +261,11 @@ export class LocalTranslationService implements OnDestroy {
       return subject.asObservable();
     }
 
-    const sourceTexts = sourceLevel.items.map(
-      (item) => {
-        const text = item.labels?.[0]?.value ?? '';
-        // Pauses are not translated; appendTranslatedLevel copies them over.
-        return text === PAUSE_MARKER ? '' : text;
-      },
-    );
+    const sourceTexts = sourceLevel.items.map((item) => {
+      const text = item.labels?.[0]?.value ?? '';
+      // Pauses are not translated; appendTranslatedLevel copies them over.
+      return isPauseValue(text) ? '' : text;
+    });
 
     return this.runWorker(sourceTexts, options, (translated, subject) => {
       try {
@@ -493,7 +494,7 @@ export class LocalTranslationService implements OnDestroy {
 
     const targetItems = sourceLevel.items.map((item, idx) => {
       const tr = translated.find((t) => t.id === idx);
-      const isPause = item.labels?.[0]?.value === PAUSE_MARKER;
+      const isPause = isPauseValue(item.labels?.[0]?.value);
       const text = isPause ? PAUSE_MARKER : (tr?.text ?? '');
       const labels: OLabel[] = [new OLabel(uniqueTargetName, text)];
       labels.push(...extraLabelsOf(item));

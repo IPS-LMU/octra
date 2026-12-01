@@ -71,6 +71,7 @@ import { PipelineQueuePersistenceEffects } from './app/core/store/pipeline-queue
 import * as fromPipelineQueue from './app/core/store/pipeline-queue/pipeline-queue.reducer';
 import * as fromPipeline from './app/core/store/pipeline/pipeline.reducer';
 import * as fromUser from './app/core/store/user/user.reducer';
+import { acquireSingleTabLock } from './app/single-tab-lock';
 import { environment } from './environments/environment';
 
 // Strip unknown query params before Angular router initializes.
@@ -109,143 +110,156 @@ import { environment } from './environments/environment';
   }
 })();
 
-bootstrapApplication(AppComponent, {
-  providers: [
-    // Routing
-    provideZoneChangeDetection(),
-    provideRouter(APP_ROUTES, withEnabledBlockingInitialNavigation()),
+const start = () =>
+  bootstrapApplication(AppComponent, {
+    providers: [
+      // Routing
+      provideZoneChangeDetection(),
+      provideRouter(APP_ROUTES, withEnabledBlockingInitialNavigation()),
 
-    // Forms
-    FormsModule,
-    ReactiveFormsModule,
+      // Forms
+      FormsModule,
+      ReactiveFormsModule,
 
-    // NgRx (requires importProvidersFrom because they return ModuleWithProviders)
-    importProvidersFrom(
-      StoreModule.forRoot(
-        {
-          application: fromApplication.reducer,
-          authentication: authenticationReducer,
-          user: fromUser.reducer,
-          pipeline: fromPipeline.reducer,
-          pipelineQueue: fromPipelineQueue.reducer,
-        },
-        {
-          metaReducers: !environment.production ? [] : [],
-          runtimeChecks: {
-            strictActionImmutability: true,
-            strictStateImmutability: true,
+      // NgRx (requires importProvidersFrom because they return ModuleWithProviders)
+      importProvidersFrom(
+        StoreModule.forRoot(
+          {
+            application: fromApplication.reducer,
+            authentication: authenticationReducer,
+            user: fromUser.reducer,
+            pipeline: fromPipeline.reducer,
+            pipelineQueue: fromPipelineQueue.reducer,
           },
-        },
-      ),
-    ),
-    ...(!environment.production
-      ? [
-          importProvidersFrom(
-            StoreDevtoolsModule.instrument({
-              trace: !environment.production,
-              maxAge: 200,
-              logOnly: !environment.production,
-              connectInZone: true,
-            }),
-          ),
-        ]
-      : []),
-    importProvidersFrom(
-      EffectsModule.forRoot([
-        IDBEffects,
-        BundleRestoreEffects,
-        PipelineQueuePersistenceEffects,
-        ApplicationInitEffects,
-        ApplicationSessionEffects,
-        ApplicationUiEffects,
-        APIEffects,
-        AuthenticationEffects,
-      ]),
-      EffectsModule.forFeature([]),
-    ),
-
-    // Shared & Modals
-    ...SHARED_PROVIDERS,
-    ...MODALS_PROVIDERS,
-
-    // i18n & UI Modules (standalone or root)
-    importProvidersFrom(TranslocoRootModule),
-    NgbDropdownModule,
-    NgbNavModule,
-    NgbModalModule,
-    NgbPopoverModule,
-    NgbTooltipModule,
-    NgbCollapseModule,
-    NgbOffcanvasModule,
-
-    // Feature Modules (NgModules must be wrapped in importProvidersFrom)
-    importProvidersFrom(PagesModule),
-    importProvidersFrom(NgxOctraApiModule),
-    TrattComponentsModule,
-    TrattUtilitiesModule,
-
-    // Guards & Services
-    ALoginGuard,
-    DeALoginGuard,
-    AudioService,
-    TrattModalService,
-    NavbarService,
-    ReloadFileGuard,
-    AppStorageService,
-    IDBService,
-    TranscActivateGuard,
-    SettingsService,
-    BugReportService,
-    CompatibilityService,
-    MultiThreadingService,
-    // LocalDiarizationRuntimeService is providedIn: 'root' and needs this
-    // factory at the same scope — diarize() already creates a fresh Worker
-    // per call (see LocalDiarizationRuntimeService.diarize()'s
-    // this.createWorker() call), so root-scoping the factory doesn't lose
-    // the "fresh worker per attempt" behavior. This used to live in
-    // LoginComponent's own `providers` array as a workaround for a DI scope
-    // mismatch bug (see commit 0b192eb67); providing it here alongside the
-    // now-root-provided service is the proper fix.
-    {
-      provide: LOCAL_DIARIZATION_WORKER_FACTORY,
-      useValue: () =>
-        new Worker(
-          new URL(
-            './app/core/workers/pyannote-diarization.worker',
-            import.meta.url,
-          ),
-          { type: 'module' },
+          {
+            metaReducers: !environment.production ? [] : [],
+            runtimeChecks: {
+              strictActionImmutability: true,
+              strictStateImmutability: true,
+            },
+          },
         ),
-    },
+      ),
+      ...(!environment.production
+        ? [
+            importProvidersFrom(
+              StoreDevtoolsModule.instrument({
+                trace: !environment.production,
+                maxAge: 200,
+                logOnly: !environment.production,
+                connectInZone: true,
+              }),
+            ),
+          ]
+        : []),
+      importProvidersFrom(
+        EffectsModule.forRoot([
+          IDBEffects,
+          BundleRestoreEffects,
+          PipelineQueuePersistenceEffects,
+          ApplicationInitEffects,
+          ApplicationSessionEffects,
+          ApplicationUiEffects,
+          APIEffects,
+          AuthenticationEffects,
+        ]),
+        EffectsModule.forFeature([]),
+      ),
 
-    // HTTP & Animation
-    provideHttpClient(withInterceptorsFromDi()),
-    provideAnimations(),
+      // Shared & Modals
+      ...SHARED_PROVIDERS,
+      ...MODALS_PROVIDERS,
 
-    // Storage & Service Worker
-    provideNgxWebstorage(
-      withNgxWebstorageConfig({
-        separator: '.',
-        prefix: 'custom',
+      // i18n & UI Modules (standalone or root)
+      importProvidersFrom(TranslocoRootModule),
+      NgbDropdownModule,
+      NgbNavModule,
+      NgbModalModule,
+      NgbPopoverModule,
+      NgbTooltipModule,
+      NgbCollapseModule,
+      NgbOffcanvasModule,
+
+      // Feature Modules (NgModules must be wrapped in importProvidersFrom)
+      importProvidersFrom(PagesModule),
+      importProvidersFrom(NgxOctraApiModule),
+      TrattComponentsModule,
+      TrattUtilitiesModule,
+
+      // Guards & Services
+      ALoginGuard,
+      DeALoginGuard,
+      AudioService,
+      TrattModalService,
+      NavbarService,
+      ReloadFileGuard,
+      AppStorageService,
+      IDBService,
+      TranscActivateGuard,
+      SettingsService,
+      BugReportService,
+      CompatibilityService,
+      MultiThreadingService,
+      // LocalDiarizationRuntimeService is providedIn: 'root' and needs this
+      // factory at the same scope — diarize() already creates a fresh Worker
+      // per call (see LocalDiarizationRuntimeService.diarize()'s
+      // this.createWorker() call), so root-scoping the factory doesn't lose
+      // the "fresh worker per attempt" behavior. This used to live in
+      // LoginComponent's own `providers` array as a workaround for a DI scope
+      // mismatch bug (see commit 0b192eb67); providing it here alongside the
+      // now-root-provided service is the proper fix.
+      {
+        provide: LOCAL_DIARIZATION_WORKER_FACTORY,
+        useValue: () =>
+          new Worker(
+            new URL(
+              './app/core/workers/pyannote-diarization.worker',
+              import.meta.url,
+            ),
+            { type: 'module' },
+          ),
+      },
+
+      // HTTP & Animation
+      provideHttpClient(withInterceptorsFromDi()),
+      provideAnimations(),
+
+      // Storage & Service Worker
+      provideNgxWebstorage(
+        withNgxWebstorageConfig({
+          separator: '.',
+          prefix: 'custom',
+        }),
+        withLocalStorage(),
+        withSessionStorage(),
+      ),
+      provideServiceWorker('ngsw-worker.js', {
+        enabled: false,
       }),
-      withLocalStorage(),
-      withSessionStorage(),
-    ),
-    provideServiceWorker('ngsw-worker.js', {
-      enabled: false,
-    }),
-  ],
-}).catch((err) => {
-  console.error(err);
-  document.body.innerHTML = `
+    ],
+  }).catch((err) => {
+    console.error(err);
+    document.body.innerHTML = `
     <div style="font-family:sans-serif;padding:2rem;max-width:600px;margin:auto;text-align:center;">
       <h1 style="color:#c00;">Tratt failed to start</h1>
       <p>An error occurred during initialization. This may be caused by browser incompatibility or private browsing mode.</p>
       <pre id="tratt-startup-error" style="text-align:left;background:#f5f5f5;padding:1rem;border-radius:4px;overflow:auto;max-height:200px;"></pre>
       <button onclick="location.reload()" style="margin-top:1rem;padding:0.5rem 1.5rem;cursor:pointer;">Retry</button>
     </div>`;
-  const errorEl = document.getElementById('tratt-startup-error');
-  if (errorEl) {
-    errorEl.textContent = err?.message || err;
+    const errorEl = document.getElementById('tratt-startup-error');
+    if (errorEl) {
+      errorEl.textContent = err?.message || err;
+    }
+  });
+
+acquireSingleTabLock().then((first) => {
+  if (first) {
+    return start();
   }
+  document.body.innerHTML = `
+    <div style="font-family:sans-serif;padding:2rem;max-width:600px;margin:auto;text-align:center;">
+      <h1>Tratt is already open in another tab</h1>
+      <p>Two tabs would overwrite each other's saved work. Close the other tab, then retry.</p>
+      <button onclick="location.reload()" style="margin-top:1rem;padding:0.5rem 1.5rem;cursor:pointer;">Retry</button>
+    </div>`;
 });

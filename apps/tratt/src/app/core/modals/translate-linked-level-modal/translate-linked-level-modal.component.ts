@@ -9,6 +9,7 @@ import {
 import { getEnglishLanguageLabel } from '@tratt/utilities';
 import { Subscription } from 'rxjs';
 import { HYMT_LANGUAGES } from '../../component/tratt-dropzone/auto-translate-options.component';
+import { isPauseValue } from '../../shared/service/local-transcription-finalization';
 import { LocalTranslationService } from '../../shared/service/local-translation.service';
 import { AnnotationStoreService } from '../../store/login-mode/annotation/annotation.store.service';
 import { TrattModal } from '../types';
@@ -153,7 +154,8 @@ export class TranslateLinkedLevelModalComponent
       const primary =
         item.labels.find((l) => l.name === sourceLevel.name) ??
         item.labels.find((l) => l.name !== 'Speaker');
-      return primary?.value ?? '';
+      // pauses are not translated; blank (not filtered) keeps indices aligned
+      return isPauseValue(primary?.value) ? '' : (primary?.value ?? '');
     });
 
     this.errorMessage = '';

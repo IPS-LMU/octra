@@ -149,7 +149,8 @@ export class CTMConverter extends Converter {
 
       let start = 0;
       for (let i = 0; i < lines.length; i++) {
-        if (lines[i] !== '') {
+        // a whitespace-only line carries no row and must not be parsed as one
+        if (lines[i].trim() !== '') {
           const columns: string[] = lines[i].split(' ');
           let length = 0;
           if (isNaN(Number(columns[2]))) {
@@ -211,25 +212,27 @@ export class CTMConverter extends Converter {
 
           olevel.items.push(osegment);
 
-          if (i === lines.length - 2) {
-            if (start + length < audiofile.duration) {
-              const osegmentEnd = new OSegment(
-                i + 2,
-                Math.round((start + length) * sampleRate),
-                Math.round(
-                  (audiofile.duration - (start + length)) * sampleRate,
-                ),
-                [new OLabel('Tier_1', '')],
-                true,
-              );
-
-              olevel.items.push(osegmentEnd);
-            }
-          }
-
           start += length;
         }
       }
+      // Tail unit: `start` is already the end of the last row in seconds
+      // (start += length above), audiofile.duration is in samples.
+      const tailStart = Math.round(start * audiofile.sampleRate);
+      if (olevel.items.length > 0 && tailStart < audiofile.duration) {
+        olevel.items.push(
+          new OSegment(
+            olevel.items[olevel.items.length - 1].id + 1,
+            tailStart,
+            audiofile.duration - tailStart,
+            [new OLabel('Tier_1', '')],
+            true,
+          ),
+        );
+      }
+
+      // a leading pad and the first row would otherwise both carry id 1
+      olevel.items.forEach((it, k) => (it.id = k + 1));
+
       result.levels.push(olevel);
 
       return {

@@ -41,6 +41,7 @@
     "delete file": "파일 삭제",
     "open import options": "가져오기 옵션 열기",
     "file format not supported": "지원되지 않는 파일 형식입니다.",
+    "invalid transcript": "전사 파일을 읽을 수 없습니다: {{error}}",
     "file names not same": "전사 파일 이름이 오디오 파일 이름과 일치하지 않습니다.",
     "file too large": "파일이 허용된 최대 크기 {{maxSize}} MB를 초과합니다.",
     "invalid file type": "이 파일 형식은 지원되지 않습니다.",

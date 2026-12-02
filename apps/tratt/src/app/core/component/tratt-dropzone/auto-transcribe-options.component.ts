@@ -748,13 +748,8 @@ export class AutoTranscribeOptionsComponent implements OnInit {
         takeUntilDestroyed(this.destroyRef),
       )
       .subscribe((lang: string) => {
-        // A panel that remembers its choices (/workbench's persistKey) holds
-        // an explicit user decision. Switching the interface language must
-        // not rewrite it: it would silently change the transcription
-        // language and model of every file queued afterwards.
-        if (this.persistKey()) {
-          return;
-        }
+        // The UI locale drives the transcription language, also when the
+        // panel remembers its choices (the new language is saved too).
         const exists = this.languages.some((l) => l.code === lang);
         if (exists && this.selectedLanguage !== lang) {
           this.selectedLanguage = lang;

@@ -54,6 +54,11 @@ export class OverviewModalComponent
     scrollable: true,
     size: 'xl',
     fullscreen: 'xl',
+    // Only this dialog gets the inline max-width that setDialogWidth() writes,
+    // so the below-xl rule in styles.scss is keyed on this class instead of
+    // matching every .modal-dialog that happens to carry one (same mechanism
+    // as transcr-window.component.ts).
+    modalDialogClass: 'tratt-overview-dialog',
   };
 
   private readonly host = inject(ElementRef<HTMLElement>);

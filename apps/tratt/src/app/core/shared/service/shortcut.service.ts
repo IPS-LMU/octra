@@ -38,7 +38,18 @@ export class ShortcutService {
 
   initShortcuts() {
     hotkeys.unbind();
-    hotkeys.filter = () => true;
+    // While a modal has focus, Escape belongs to the modal, not to the app
+    // shortcuts. hotkeys-js runs its handler at document level — after
+    // ng-bootstrap's own keydown listener on <ngb-modal-window> — and the
+    // handler below calls preventDefault(); ng-bootstrap only dismisses on
+    // Escape if the event is still unconsumed when its next animation frame
+    // runs, so every dialog (however it set `keyboard`) lost the key. Only
+    // Escape inside a dialog is filtered: every other shortcut, and Escape
+    // everywhere else, keeps working exactly as before.
+    hotkeys.filter = (event) =>
+      event.key !== 'Escape' ||
+      !(event.target instanceof Element) ||
+      !event.target.closest('ngb-modal-window');
 
     const registerItems = (group: ShortcutGroup, isGeneral: boolean) => {
       for (const item of group.items) {

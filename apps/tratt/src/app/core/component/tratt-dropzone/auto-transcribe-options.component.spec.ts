@@ -247,7 +247,7 @@ describe('AutoTranscribeOptionsComponent persistKey', () => {
     expect(next.numSpeakers).toBe(3);
   });
 
-  it('keeps the remembered language and model when the interface language changes', async () => {
+  it('follows the interface language, and remembers it, when it changes', async () => {
     const lang$ = new Subject<string>();
     TestBed.resetTestingModule();
     await TestBed.configureTestingModule({
@@ -270,14 +270,11 @@ describe('AutoTranscribeOptionsComponent persistKey', () => {
     fixture.componentRef.setInput('persistKey', KEY);
     const component = fixture.componentInstance;
     await component.ngOnInit();
-    const language = component.selectedLanguage;
-    const modelId = component.selectedModelId;
 
     lang$.next('sv');
 
-    expect(component.selectedLanguage).toBe(language);
-    expect(component.selectedModelId).toBe(modelId);
-    expect(JSON.parse(localStorage.getItem(KEY)!).language).toBe(language);
+    expect(component.selectedLanguage).toBe('sv');
+    expect(JSON.parse(localStorage.getItem(KEY)!).language).toBe('sv');
   });
 
   it('does not overwrite the stored choices with defaults before restoring them', async () => {

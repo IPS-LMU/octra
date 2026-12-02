@@ -526,6 +526,22 @@ ul.pagination.pagination-sm {
   }
 }
 
+/* The overview dialog keeps a dragged width as an inline max-width on
+   .modal-dialog (overview-modal.component.ts setDialogWidth). Below xl that
+   dialog is fullscreen and its resize handles are display:none, so a width
+   saved on a wide screen would leave ~200px of dead space nothing can undo —
+   undoing is a double-click on a handle that is no longer there. Full screen
+   wins there; the stored width still applies from xl up.
+   .tratt-overview-dialog comes from OverviewModalComponent.options
+   (modalDialogClass), so — unlike a [style*="max-width"] selector — no other
+   dialog can be caught by this rule; !important is only what it takes to beat
+   the inline declaration. Same shape as .transcr-window-dialog above. */
+@media (max-width: 1199.98px) {
+  .modal-dialog.tratt-overview-dialog {
+    max-width: 100% !important;
+  }
+}
+
 /* Below 768px the header centre slot wraps to a second row; keep content clear of it.
    Depends on :has() and must mirror the :not(:empty) rule in navbar.component.scss. */
 :root {

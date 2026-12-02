@@ -41,6 +41,7 @@
     "delete file": "Bestand verwijderen",
     "open import options": "Importopties openen",
     "file format not supported": "Bestandsformaat wordt niet ondersteund.",
+    "invalid transcript": "De transcriptie kon niet worden gelezen: {{error}}",
     "file names not same": "De bestandsnaam van het transcript komt niet overeen met die van het audiobestand.",
     "file too large": "Het bestand overschrijdt de maximaal toegestane grootte van {{maxSize}} MB.",
     "invalid file type": "Dit bestandstype wordt niet ondersteund.",

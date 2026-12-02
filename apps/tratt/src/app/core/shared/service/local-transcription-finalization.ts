@@ -51,6 +51,12 @@ export interface TranscriptionFinalizationOptions {
 
 export const DEFAULT_BREAK_MARKER_CODE = '<P>';
 
+/** Whether a label value is the pause marker (surrounding spaces ignored). */
+export const isPauseValue = (
+  value: string | undefined,
+  code: string = DEFAULT_BREAK_MARKER_CODE,
+): boolean => value?.trim() === code;
+
 export function finalizeTranscriptionAnnotJson(
   annotJson: OAnnotJSON,
   options: TranscriptionFinalizationOptions,

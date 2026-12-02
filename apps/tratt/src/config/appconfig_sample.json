@@ -38,13 +38,13 @@
     "languages": ["en", "de", "nl", "it", "ko", "zh", "sv"],
     "audioExamples": [
       {
-        "language": "de",
-        "url": "media/Bahnauskunft.mp3",
-        "description": "Individuelle Beschreibung der Audiosequenz"
+        "language": "sv",
+        "url": "media/swedish_demo.opus",
+        "description": "Beskrivning av ljudsekvensen"
       },
       {
         "language": "en",
-        "url": "media/Bahnauskunft.mp3",
+        "url": "media/english_demo.opus",
         "description": "Description for the audio sequence"
       }
     ],

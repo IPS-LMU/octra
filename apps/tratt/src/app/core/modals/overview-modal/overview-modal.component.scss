@@ -7,23 +7,33 @@
   margin-right: 0.5rem;
 }
 
-/* Drag an edge to widen the window; double-click to reset (see setDialogWidth). */
+/* Drag an edge to widen the window; double-click to reset (see setDialogWidth).
+   The band must sit inside .modal-content: this dialog is `scrollable: true`,
+   and Bootstrap clips the content there (`overflow: hidden`), so at
+   left/right: -5px its outer half - including its own centre, which is the
+   pixel a user aims at - was clipped away and hit-tested to .modal-content. */
 .resize-handle {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 10px;
+  /* Must stay below half the modal-body scrollbar width (15px with a classic
+     scrollbar in Chromium/Firefox on Windows+Linux; overlay scrollbars on
+     macOS/iPad take no layout space). Wider and the band covers the
+     scrollbar's own centre, so pointerdown there goes to the handle and the
+     scrollbar can no longer be dragged. 6px is also deeper than the 5px the
+     clipped -5px version actually offered. */
+  width: 6px;
   z-index: 10;
   cursor: ew-resize;
   touch-action: none;
 }
 
 .resize-handle.left {
-  left: -5px;
+  left: 0;
 }
 
 .resize-handle.right {
-  right: -5px;
+  right: 0;
 }
 
 /* below xl the window is full screen, so there is nothing to resize */

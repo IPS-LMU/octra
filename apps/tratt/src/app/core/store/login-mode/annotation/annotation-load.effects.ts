@@ -762,24 +762,31 @@ export class AnnotationLoadEffects {
                 inputs: TaskInputOutputDto[];
               }>[] = [];
 
+              // demo audio follows browser language: swedish if set, english otherwise
+              const examples =
+                state.application.appConfiguration!.tratt.audioExamples;
+              const demoLang = navigator.language?.toLowerCase().startsWith('sv')
+                ? 'sv'
+                : 'en';
+              const demoExample =
+                examples.find((e) => e.language === demoLang) ?? examples[0];
+
               if (a.mode === LoginMode.DEMO) {
                 observables.push(
                   of({
-                    inputs: state.application
-                      .appConfiguration!.tratt.audioExamples.map((a) => {
-                        return {
-                          id: Date.now().toString(),
-                          filename: FileInfo.fromURL(a.url).fullname,
-                          fileType: 'audio/wave',
-                          chain_position: 0,
-                          type: 'input',
-                          url: a.url,
-                          creator_type: TaskInputOutputCreatorType.user,
-                          content: '',
-                          content_type: '',
-                        };
-                      })
-                      .slice(0, 1),
+                    inputs: [demoExample].map((a) => {
+                      return {
+                        id: Date.now().toString(),
+                        filename: FileInfo.fromURL(a.url).fullname,
+                        fileType: 'audio/ogg',
+                        chain_position: 0,
+                        type: 'input',
+                        url: a.url,
+                        creator_type: TaskInputOutputCreatorType.user,
+                        content: '',
+                        content_type: '',
+                      };
+                    }),
                   }),
                 );
               } else if (a.mode === LoginMode.LOCAL) {
@@ -958,8 +965,7 @@ export class AnnotationLoadEffects {
                     {
                       orgtext:
                         LoginMode.DEMO === state.application.mode!
-                          ? state.application.appConfiguration!.tratt
-                              .audioExamples[0].description
+                          ? demoExample.description
                           : '',
                     },
                   );

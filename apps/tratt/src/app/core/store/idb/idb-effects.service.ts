@@ -634,7 +634,12 @@ export class IDBEffects {
     this.actions$.pipe(
       ofType(ApplicationActions.changeApplicationOption.do),
       withLatestFrom(this.store),
-      exhaustMap(([action, state]) => {
+      // exhaustMap silently IGNORES a trigger arriving while the previous write
+      // is still running: a second option changed within the write latency never
+      // reached IndexedDB, while AppStorageService had already told the UI it was
+      // saved. concatMap serialises the writes and answers every trigger.
+      // (A write that never settles still blocks the queue - see the brief.)
+      concatMap(([action, state]) => {
         return this.idbService.saveOption(action.name, action.value).pipe(
           map((a) => ApplicationActions.changeApplicationOption.success()),
           catchError((error: Error) =>
@@ -652,7 +657,7 @@ export class IDBEffects {
   saveUserProfile$ = createEffect(() =>
     this.actions$.pipe(
       ofType(UserActions.setUserProfile),
-      exhaustMap((action) => {
+      concatMap((action) => {
         return this.idbService
           .saveOption('userProfile', { name: action.name, email: action.email })
           .pipe(
@@ -672,7 +677,7 @@ export class IDBEffects {
   saveAppLanguage$ = createEffect(() =>
     this.actions$.pipe(
       ofType(ApplicationActions.setAppLanguage),
-      exhaustMap((action) => {
+      concatMap((action) => {
         return this.idbService.saveOption('language', action.language).pipe(
           map(() => IDBActions.saveAppLanguage.success()),
           catchError((error: Error) => {
@@ -708,7 +713,7 @@ export class IDBEffects {
   saveEasyMode$ = createEffect(() =>
     this.actions$.pipe(
       ofType(ApplicationActions.setEasyMode),
-      exhaustMap((action) => {
+      concatMap((action) => {
         return this.idbService.saveOption('easyMode', action.easyMode).pipe(
           map(() => IDBActions.saveEasyMode.success()),
           catchError((error: Error) => {
@@ -726,7 +731,7 @@ export class IDBEffects {
   saveHighlightingEnabled$ = createEffect(() =>
     this.actions$.pipe(
       ofType(ApplicationActions.setHighlightingEnabled),
-      exhaustMap((action) => {
+      concatMap((action) => {
         return this.idbService
           .saveOption('highlightingEnabled', action.highlightingEnabled)
           .pipe(
@@ -821,7 +826,7 @@ export class IDBEffects {
   saveAudioSettings$ = createEffect(() =>
     this.actions$.pipe(
       ofType(ApplicationActions.setAudioSettings),
-      exhaustMap((action) => {
+      concatMap((action) => {
         return this.idbService
           .saveOption('audioSettings', {
             volume: action.volume,
@@ -844,7 +849,7 @@ export class IDBEffects {
   saveCurrentEditor$ = createEffect(() =>
     this.actions$.pipe(
       ofType(AnnotationActions.setCurrentEditor.do),
-      exhaustMap((action) => {
+      concatMap((action) => {
         return this.idbService
           .saveOption('interface', action.currentEditor)
           .pipe(

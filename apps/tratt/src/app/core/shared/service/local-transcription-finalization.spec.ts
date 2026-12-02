@@ -1,6 +1,9 @@
 import { describe, expect, it } from '@jest/globals';
 import { OAnnotJSON, OLabel, OSegment, OSegmentLevel } from '@tratt/annotation';
-import { finalizeTranscriptionAnnotJson } from './local-transcription-finalization';
+import {
+  finalizeTranscriptionAnnotJson,
+  isPauseValue,
+} from './local-transcription-finalization';
 
 describe('finalizeTranscriptionAnnotJson', () => {
   it('applies diarization speaker labels when speaker turns are provided', () => {
@@ -177,5 +180,14 @@ describe('finalizeTranscriptionAnnotJson', () => {
       false,
     ]);
     expect(level.items.map((i) => i.id)).toEqual([1, 2, 3, 4]);
+  });
+});
+
+describe('isPauseValue', () => {
+  it('ignores surrounding spaces and rejects other text', () => {
+    expect(isPauseValue('<P>')).toBe(true);
+    expect(isPauseValue(' <P> ')).toBe(true);
+    expect(isPauseValue('hello')).toBe(false);
+    expect(isPauseValue(undefined)).toBe(false);
   });
 });

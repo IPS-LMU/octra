@@ -2,6 +2,12 @@
 
 This file was generated using [@jscutlery/semver](https://github.com/jscutlery/semver).
 
+## [2.2.1](https://github.com/IPS-LMU/octra/compare/utilities-2.2.0...utilities-2.2.1) (2026-12-14)
+
+### Features
+
+* **utilities:** options on removeEmptyProperties overwrites default values ([7282794](https://github.com/IPS-LMU/octra/commit/728279482e6631cd0cb89caa3b54c16caf0d6261))
+
 # [2.2.0](https://github.com/IPS-LMU/octra/compare/utilities-2.1.3...utilities-2.2.0) (2026-09-30)
 
 ### Features

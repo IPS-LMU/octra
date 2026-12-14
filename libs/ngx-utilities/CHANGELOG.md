@@ -2,6 +2,12 @@
 
 This file was generated using [@jscutlery/semver](https://github.com/jscutlery/semver).
 
+## [1.0.3](https://github.com/IPS-LMU/octra/compare/ngx-utilities-1.0.2...ngx-utilities-1.0.3) (2026-12-14)
+
+### Bug Fixes
+
+* **octra:** service-worker throws error while loading audio via html ([293fcd1](https://github.com/IPS-LMU/octra/commit/293fcd1b68f6baa849c1d1517a956e31149b8ea6))
+
 ## [1.0.2](https://github.com/IPS-LMU/octra/compare/ngx-utilities-1.0.1...ngx-utilities-1.0.2) (2026-01-28)
 
 

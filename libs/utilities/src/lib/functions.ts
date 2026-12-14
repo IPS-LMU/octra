@@ -241,21 +241,25 @@ export const range = (start: number, end: number) => Array.from({ length: end - 
 
 /**
  * removes all empty values from an given object.
- * @param obj
- * @param options
+ * @param obj object that should be cleaned up
+ * @param options options that should overwrite the default values
  */
 export function removeEmptyProperties<T>(
   obj: T,
-  options: {
+  options?: {
     removeEmptyStrings?: boolean;
     removeNull?: boolean;
     removeUndefined?: boolean;
-  } = {
-    removeEmptyStrings: true,
-    removeNull: true,
-    removeUndefined: true,
   },
 ): T {
+  options = {
+    ...{
+      removeEmptyStrings: true,
+      removeNull: true,
+      removeUndefined: true,
+    },
+    ...(options ?? {}),
+  };
   if (Array.isArray(obj)) {
     const filtered = obj.filter(
       (a) =>

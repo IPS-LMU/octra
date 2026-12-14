@@ -22,7 +22,10 @@ export default defineConfig(() => ({
   },
   plugins: [
     viteStaticCopy({
-      targets: [{ src: '*.md', dest: '.' }],
+      targets: [
+        { src: '*.md', dest: '.' },
+        { src: 'package.json', dest: '.' },
+      ],
     }),
     dts({
       entryRoot: 'src',

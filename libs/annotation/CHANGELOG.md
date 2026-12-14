@@ -2,6 +2,17 @@
 
 This file was generated using [@jscutlery/semver](https://github.com/jscutlery/semver).
 
+# [2.1.0](https://github.com/IPS-LMU/octra/compare/annotation-2.0.2...annotation-2.1.0) (2026-12-14)
+
+### Bug Fixes
+
+* **annotation:** duplicated levels share item IDs with new segments ([5411c21](https://github.com/IPS-LMU/octra/commit/5411c21255e34f26a4b166ec45583546da9e6f38))
+* **annotation:** Whisper import drops overlapping and rounded segments ([a2070e2](https://github.com/IPS-LMU/octra/commit/a2070e27790e786de624dc10df7546fd05ead479))
+
+### Features
+
+* **ngx-components:** video-player for embedding online videos depending on the selected language ([0468777](https://github.com/IPS-LMU/octra/commit/0468777684f2ff94951b3893843c6705c8f9a302))
+
 ## [2.0.2](https://github.com/IPS-LMU/octra/compare/annotation-2.0.1...annotation-2.0.2) (2026-10-09)
 
 ### Bug Fixes

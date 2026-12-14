@@ -6,7 +6,7 @@ export * from './audio/html-audioplayer';
 export * from './bugreport-modal/bugreport-modal.component';
 export * from './bugreport-modal/types';
 export * from './form-generator/form-generator.module';
-export * from './form-generator/array-adder/octra-form-array-adder.component';
+export * from './form-generator/array-control/array-adder/octra-form-array-adder.component';
 export * from './form-generator/array-control/octra-form-array-control.component';
 export * from './form-generator/form-generator.module';
 export * from './form-generator/number-control/octra-form-number-control.component';

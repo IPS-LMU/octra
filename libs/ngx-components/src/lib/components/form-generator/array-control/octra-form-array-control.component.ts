@@ -1,7 +1,7 @@
 import { NgClass } from '@angular/common';
 import { ChangeDetectionStrategy, Component, forwardRef, Input } from '@angular/core';
 import { NG_VALIDATORS, NG_VALUE_ACCESSOR } from '@angular/forms';
-import { OctraFormArrayAdderComponent } from '../array-adder/octra-form-array-adder.component';
+import { OctraFormArrayAdderComponent } from './array-adder/octra-form-array-adder.component';
 import { ToolconfigBaseControlComponent } from '../base-control/octra-form-base-control';
 import { NgbPopover } from '@ng-bootstrap/ng-bootstrap';
 

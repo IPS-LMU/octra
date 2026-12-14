@@ -4,7 +4,7 @@ import { FormsModule } from '@angular/forms';
 import { TranslocoPipe } from '@jsverse/transloco';
 import { NgbPopover } from '@ng-bootstrap/ng-bootstrap';
 import { QuestionMarkComponent } from '../question-mark/question-mark.component';
-import { OctraFormArrayAdderComponent } from './array-adder/octra-form-array-adder.component';
+import { OctraFormArrayAdderComponent } from './array-control/array-adder/octra-form-array-adder.component';
 import { OctraFormArrayControlComponent } from './array-control/octra-form-array-control.component';
 import { OctraFormNumberControlComponent } from './number-control/octra-form-number-control.component';
 import { OctraFormSelectControlComponent } from './select-control/octra-form-select-control.component';

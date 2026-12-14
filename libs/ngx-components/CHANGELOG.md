@@ -2,6 +2,8 @@
 
 This file was generated using [@jscutlery/semver](https://github.com/jscutlery/semver).
 
+## [2.1.1](https://github.com/IPS-LMU/octra/compare/ngx-components-2.1.0...ngx-components-2.1.1) (2026-12-14)
+
 # [2.1.0](https://github.com/IPS-LMU/octra/compare/ngx-components-2.0.1...ngx-components-2.1.0) (2026-11-11)
 
 ### Bug Fixes

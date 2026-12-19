@@ -286,7 +286,7 @@ export class AudioViewerService {
   set dragableBoundaryID(value: number) {
     if (value > -1 && this._dragableBoundaryID === -1) {
       // started
-      this.tempAnnotation = this.annotation;
+      this.tempAnnotation = this.annotation?.clone();
       this.subscrManager.add(
         timer(0).subscribe({
           next: () => {
@@ -485,6 +485,8 @@ export class AudioViewerService {
 
     this.bringToFront('#timeStamps');
     this.bringToFront('.line-selections');
+    this.layers?.overlay.batchDraw();
+    this.layers?.boundaries.batchDraw();
   }
 
   private bringToFront(name: string) {
@@ -1102,6 +1104,7 @@ export class AudioViewerService {
     const segCanvasElements = this.layers?.overlay.find('.segments');
     if (clearAll) {
       segCanvasElements?.forEach((a) => a.destroy());
+      this.layers?.overlay.find('.segment').forEach((a) => a.destroy());
     }
 
     const segTimeLabels = this.layers?.overlay.find('#timeStamps');
@@ -1110,8 +1113,7 @@ export class AudioViewerService {
     }
 
     if (clearAll && this.layers?.boundaries) {
-      this.layers.boundaries.children.forEach((a) => a.destroy());
-      this.layers.boundaries.children = [];
+      this.layers.boundaries.destroyChildren();
     }
 
     if (this.innerWidth !== undefined) {
@@ -1169,8 +1171,9 @@ export class AudioViewerService {
               const segment = segments[i];
               const beginTime = i > 0 ? segments[i - 1].time.clone() : this.audioManager.createSampleUnit(0);
               const start = beginTime.sub(this.audioChunk.time.start.clone());
+              const end = segment.time.sub(this.audioChunk.time.start.clone());
               const absXStart = this.audioTCalculator.samplestoAbsX(start, this.audioChunk.time.duration);
-              const absXEnd = this.audioTCalculator.samplestoAbsX(segment.time, this.audioChunk.time.duration);
+              const absXEnd = this.audioTCalculator.samplestoAbsX(end, this.audioChunk.time.duration);
 
               const yStart =
                 (this.innerWidth < this.AudioPxWidth ? Math.floor(absXStart / this.innerWidth) : 0) *
@@ -1254,6 +1257,8 @@ export class AudioViewerService {
 
     this.bringToFront('#timeStamps');
     this.bringToFront('.line-selections');
+    this.layers?.overlay.batchDraw();
+    this.layers?.boundaries.batchDraw();
   }
 
   drawAllBoundaries() {
@@ -1318,7 +1323,7 @@ export class AudioViewerService {
         }
 
         if (this.settings.boundaries.enabled) {
-          this.layers.boundaries.children.forEach((a) => a.destroy());
+          this.layers.boundaries.destroyChildren();
           this.drawNewBoundaries(boundariesToDraw);
           this.layers.boundaries.batchDraw();
         }
@@ -1443,6 +1448,7 @@ export class AudioViewerService {
 
             overlayGroup = new Konva.Group({
               id: `segment_${segment.id}`,
+              name: 'segment',
             });
 
             const overlaySegment = new Konva.Shape({
@@ -1661,6 +1667,7 @@ export class AudioViewerService {
             }
             this._mouseDown = true;
           } else if ($event.type === 'mouseup') {
+            const wasDraggingBoundary = this._dragableBoundaryID > -1;
             this.handleBoundaryDragging(absX, absXInTime, true);
 
             this.overboundary = false;
@@ -1672,7 +1679,10 @@ export class AudioViewerService {
               status: 'stopped',
             });
             this._dragableBoundaryID = -1;
-            this.updateAllSegments();
+            if (wasDraggingBoundary) {
+              this.updateAllSegments(true);
+              this.layers?.overlay.batchDraw();
+            }
           }
 
           return lineNum;
@@ -1733,12 +1743,14 @@ export class AudioViewerService {
 
             if (previousSegment && newTime.samples < previousSegment.time.samples + limitPadding) {
               newTime = previousSegment.time.add(this.audioManager.createSampleUnit(limitPadding));
+            } else if (!previousSegment && newTime.samples < limitPadding) {
+              newTime = this.audioManager.createSampleUnit(limitPadding);
             } else if (nextSegment && newTime.samples > nextSegment.time.samples - limitPadding) {
               newTime = nextSegment.time.sub(this.audioManager.createSampleUnit(limitPadding));
             }
 
             segment.time = newTime;
-            annotation.changeCurrentSegmentBySamplePosition(segment.time, segment);
+            annotation = annotation.changeCurrentItemById(segment.id, segment);
 
             if (emit) {
               this.currentLevelChange.emit({
@@ -1753,48 +1765,86 @@ export class AudioViewerService {
             }
           } else if (this.drawnSelection?.duration?.samples) {
             // move all segments with difference to left or right
+            this.drawnSelection.checkSelection();
+            const selStart = this.drawnSelection.start.samples;
+            const selEnd = this.drawnSelection.end.samples;
             const oldSamplePosition = segment.time.samples;
             const newSamplePosition = this.audioTCalculator.absXChunktoSampleUnit(absX, this.audioChunk)?.samples;
-            const diff = newSamplePosition! - oldSamplePosition;
-            let changedItems: OctraAnnotationSegment[] = [];
 
-            if (diff > 0) {
-              // shift to right
-              for (const currentLevelElement of (annotation.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment>)!.items) {
-                if (
-                  currentLevelElement.time.samples >= segment.time.samples &&
-                  currentLevelElement.time.samples + diff < this.drawnSelection.end!.samples
-                ) {
-                  const newItem = currentLevelElement.clone(currentLevelElement.id);
-                  newItem.time = currentLevelElement.time.add(this.audioManager.createSampleUnit(diff));
-                  annotation = annotation.changeCurrentItemById(currentLevelElement.id, newItem);
-                  changedItems.push(newItem);
+            if (newSamplePosition !== undefined) {
+              const diff = newSamplePosition - oldSamplePosition;
+              const items = currentLevel.items;
+              const changedItems: OctraAnnotationSegment[] = [];
+
+              if (diff > 0 && index < items.length - 1) {
+                // shift to right: collect all movable boundaries from dragged segment up to selection end
+                const movableItems: OctraAnnotationSegment[] = [];
+                let lastMovableIndex = -1;
+                for (let i = index; i < items.length - 1; i++) {
+                  if (items[i].time.samples < selEnd) {
+                    movableItems.push(items[i]);
+                    lastMovableIndex = i;
+                  } else {
+                    break;
+                  }
+                }
+
+                if (movableItems.length > 0) {
+                  const lastMovable = movableItems[movableItems.length - 1];
+                  const nextFixed = items[lastMovableIndex + 1];
+                  const maxAllowedEnd = Math.min(selEnd, nextFixed.time.samples - limitPadding);
+                  const maxDiff = maxAllowedEnd - lastMovable.time.samples;
+                  const effectiveDiff = Math.min(diff, maxDiff);
+
+                  if (effectiveDiff > 0) {
+                    const diffUnit = this.audioManager.createSampleUnit(effectiveDiff);
+                    for (const itemToMove of movableItems) {
+                      const newItem = itemToMove.clone(itemToMove.id);
+                      newItem.time = itemToMove.time.add(diffUnit);
+                      annotation = annotation.changeCurrentItemById(itemToMove.id, newItem);
+                      changedItems.push(newItem);
+                    }
+                  }
+                }
+              } else if (diff < 0 && index < items.length - 1) {
+                // shift to left: collect all movable boundaries from selection start up to dragged segment
+                const movableItems: OctraAnnotationSegment[] = [];
+                let firstMovableIndex = -1;
+                for (let i = index; i >= 0; i--) {
+                  if (items[i].time.samples > selStart) {
+                    movableItems.unshift(items[i]);
+                    firstMovableIndex = i;
+                  } else {
+                    break;
+                  }
+                }
+
+                if (movableItems.length > 0) {
+                  const firstMovable = movableItems[0];
+                  const prevFixed = firstMovableIndex > 0 ? items[firstMovableIndex - 1] : undefined;
+                  const minAllowedStart = Math.max(selStart, limitPadding, prevFixed ? prevFixed.time.samples + limitPadding : limitPadding);
+                  const minDiff = minAllowedStart - firstMovable.time.samples;
+                  const effectiveDiff = Math.max(diff, minDiff);
+
+                  if (effectiveDiff < 0) {
+                    const diffUnit = this.audioManager.createSampleUnit(effectiveDiff);
+                    for (const itemToMove of movableItems) {
+                      const newItem = itemToMove.clone(itemToMove.id);
+                      newItem.time = itemToMove.time.add(diffUnit);
+                      annotation = annotation.changeCurrentItemById(itemToMove.id, newItem);
+                      changedItems.push(newItem);
+                    }
+                  }
                 }
               }
-            } else {
-              // shift to left
-              for (const currentLevelElement of (annotation.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment>)!.items) {
-                if (
-                  currentLevelElement.time.samples <= segment.time.samples &&
-                  currentLevelElement.time.samples + diff > this.drawnSelection.start!.samples
-                ) {
-                  const newItem = currentLevelElement.clone(currentLevelElement.id);
-                  newItem.time = currentLevelElement.time.add(this.audioManager.createSampleUnit(diff));
-                  annotation = annotation.changeCurrentItemById(currentLevelElement.id, newItem);
-                  changedItems.push(newItem);
-                } else if (currentLevelElement.time.samples - diff < 0) {
-                  changedItems = [];
-                  break;
-                }
-              }
-            }
 
-            if (changedItems.length > 0 && emit) {
-              this.currentLevelChange.emit({
-                type: 'change',
-                items: changedItems.map((a) => ({ instance: a })),
-              });
-              this.annotationChange.emit(annotation);
+              if (changedItems.length > 0 && emit) {
+                this.currentLevelChange.emit({
+                  type: 'change',
+                  items: changedItems.map((a) => ({ instance: a })),
+                });
+                this.annotationChange.emit(annotation);
+              }
             }
           }
         }
@@ -2700,6 +2750,7 @@ export class AudioViewerService {
             id: this._dragableBoundaryID,
             status: 'dragging',
           });
+          this.updateAllSegments(true);
           this.layers?.overlay.batchDraw();
         }
       }
@@ -4232,16 +4283,26 @@ export class AudioViewerService {
   }
 
   private mouseChange = async (event: any) => {
-    if (this.innerWidth) {
-      const absXPos = this.hoveredLine * this.innerWidth + event.layerX;
+    if (typeof event.shiftKey === 'boolean') {
+      this.shiftPressed = event.shiftKey;
+    }
+
+    if (this.innerWidth && this.layers !== undefined) {
+      const tempLine = this.getLineNumber(event.layerX, event.layerY + Math.abs(this.layers.background.y()));
+      this.hoveredLine = tempLine > -1 ? tempLine : this.hoveredLine;
+      const maxLines = Math.ceil(this.AudioPxWidth / this.innerWidth);
+      const restAbsX = this.hoveredLine * this.innerWidth;
+      const lineWidth = this.hoveredLine === maxLines - 1 && maxLines > 1 ? this.AudioPxWidth - restAbsX : this.innerWidth;
+      const layerX = Math.max(0, Math.min(event.layerX, lineWidth));
+      const absXPos = Math.min(this.hoveredLine * this.innerWidth + layerX, this.AudioPxWidth);
+      const isFinishingBoundaryDrag = event.type === 'mouseup' && this._dragableBoundaryID > -1;
 
       if (
         absXPos !== undefined &&
-        absXPos > 0 &&
+        (absXPos > 0 || isFinishingBoundaryDrag) &&
         this.settings?.selection.enabled &&
         this.audioChunk &&
-        this.layers !== undefined &&
-        (!this.canvasElements.scrollBar || event.layerX < this.canvasElements.scrollBar!.x())
+        (!this.canvasElements.scrollBar || event.layerX < this.canvasElements.scrollBar!.x() || isFinishingBoundaryDrag)
       ) {
         if (event.type === 'mousedown') {
           this.audioChunk.selection.start = this.audioChunk.absolutePlayposition.clone();
@@ -4280,13 +4341,17 @@ export class AudioViewerService {
   }
 
   private onMouseMove = (event: any) => {
+    if (typeof event.shiftKey === 'boolean') {
+      this.shiftPressed = event.shiftKey;
+    }
+
     if (this.canvasElements?.mouseCaret && this.layers && this.stage && this.innerWidth) {
       const tempLine = this.getLineNumber(event.layerX, event.layerY + Math.abs(this.layers.background.y()));
       this.hoveredLine = tempLine > -1 ? tempLine : this.hoveredLine;
       const maxLines = Math.ceil(this.AudioPxWidth / this.innerWidth);
       const restAbsX = this.hoveredLine * this.innerWidth;
       const lineWidth = this.hoveredLine === maxLines - 1 && maxLines > 1 ? this.AudioPxWidth - restAbsX : this.innerWidth;
-      const layerX = Math.min(event.layerX, lineWidth);
+      const layerX = Math.max(0, Math.min(event.layerX, lineWidth));
       const absXPos = Math.min(this.hoveredLine * this.innerWidth + layerX, this.AudioPxWidth);
 
       if (!this.settings.cursor.fixed) {

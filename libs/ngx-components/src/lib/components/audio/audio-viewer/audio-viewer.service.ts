@@ -1,4 +1,4 @@
-import { EventEmitter, inject, Injectable, Renderer2 } from '@angular/core';
+import { EventEmitter, inject, Injectable, NgZone, Renderer2 } from '@angular/core';
 import {
   AnnotationAnySegment,
   AnnotationLevelType,
@@ -10,11 +10,8 @@ import {
   getStartTimeBySegmentID,
   OctraAnnotation,
   OctraAnnotationAnyLevel,
-  OctraAnnotationEvent,
-  OctraAnnotationLink,
   OctraAnnotationSegment,
   OctraAnnotationSegmentLevel,
-  OItem,
   OLabel,
 } from '@octra/annotation';
 import { AudioSelection, PlayBackStatus, SampleUnit } from '@octra/media';
@@ -22,22 +19,30 @@ import { TimespanPipe } from '@octra/ngx-utilities';
 import { SubscriptionManager } from '@octra/utilities';
 import { AudioChunk, AudioManager, AudioTimeCalculator, ShortcutGroup, ShortcutManager, TsWorkerJob } from '@octra/web-media';
 import Konva from 'konva';
-import { Subject, timer } from 'rxjs';
+import { Subject } from 'rxjs';
 import { Subscription } from 'rxjs/internal/Subscription';
 import { MultiThreadingService } from '../../../multi-threading.service';
 import { Position, Size } from '../../../obj';
 import { PlayCursor } from '../../../obj/play-cursor';
 import { AudioViewerShortcutEvent } from './audio-viewer.component';
 import { AudioViewerConfig } from './audio-viewer.config';
+import { AnnotationChange, diffAnnotations } from './helpers/annotation-differ';
+import { AudioViewerLayout, ViewportRect } from './helpers/audio-viewer-layout';
+import { PlayheadController } from './helpers/playhead-controller';
 import Vector2d = Konva.Vector2d;
 import Group = Konva.Group;
 import Layer = Konva.Layer;
 import Shape = Konva.Shape;
 import Context = Konva.Context;
 
+export type { AnnotationChange } from './helpers/annotation-differ';
+
 @Injectable()
 export class AudioViewerService {
   private multiThreadingService = inject(MultiThreadingService);
+  private ngZone = inject(NgZone);
+  private readonly timespanPipe = new TimespanPipe();
+  private readonly playheadController: PlayheadController;
 
   get focused(): boolean {
     return this._focused;
@@ -52,15 +57,10 @@ export class AudioViewerService {
   }
 
   get currentLevel(): OctraAnnotationAnyLevel<OctraAnnotationSegment> | undefined {
-    return this.annotation?.currentLevel;
+    return this._annotation?.currentLevel;
   }
 
-  private viewport?: {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  };
+  private viewport?: ViewportRect;
 
   public get mouseCursorCanvasElement(): {
     location: Vector2d | undefined;
@@ -119,9 +119,11 @@ export class AudioViewerService {
   private layers:
     | {
         background: Konva.Layer;
-        playhead: Konva.Layer;
-        boundaries: Konva.Layer;
         overlay: Konva.Layer;
+        selection: Konva.Layer;
+        boundaries: Konva.Layer;
+        playhead: Konva.Layer;
+        mouseCaret: Konva.Layer;
         scrollBars: Konva.Layer;
       }
     | undefined;
@@ -140,34 +142,23 @@ export class AudioViewerService {
     lastLine: undefined,
   };
 
-  private styles = {
-    playHead: {
-      backgroundColor: '#56a09e',
-      strokeColor: 'pruple',
-      strokeWidth: 1,
-      width: 10,
-    },
-    caret: {
-      strokeColor: 'red',
-      strokeWidth: 1,
-    },
-    height: 200,
-    border: {
-      width: 1,
-      color: '#b5b5b5',
-    },
-    background: {
-      color: '#e2e6ff',
-    },
-    grid: {
-      strokeColor: 'gray',
-      strokeWidth: 1,
-    },
-    signal: {
-      strokeColor: 'green',
-      strokeWidth: 1,
-    },
-  };
+  // Direct Konva node references to avoid O(N) scene graph `.find()` / `.findOne()` traversals
+  private lineNodes: Konva.Group[] = [];
+  private selectionRectNodes: Konva.Rect[] = [];
+  private segmentNodes = new Map<number, Konva.Group>();
+  private boundaryNodes = new Map<number, Konva.Line>();
+  private segmentsRootGroup?: Konva.Group;
+  private overlayRootContainer?: Konva.Group | Konva.Layer;
+  private boundaryRootContainer?: Konva.Group | Konva.Layer;
+  private timeStampShape?: Konva.Shape;
+
+  // O(1) segment ID -> index cache for currentLevel.items
+  private segmentIndexById = new Map<number, number>();
+
+  // Render deduplication keys
+  private lastDrawnSelectionKey = '';
+  private lastWaveformCacheKey = '';
+  private windowDragListenersAttached = false;
 
   public shortcutsManager: ShortcutManager;
   public refreshOnInternChanges = true;
@@ -203,24 +194,28 @@ export class AudioViewerService {
         radius: number;
       }
     | undefined;
-  private animation: {
-    playHead: Konva.Animation | undefined;
-  } = {
-    playHead: undefined,
-  };
 
   private grid = {
     verticalLines: 3,
     horizontalLines: 2,
   };
 
-  annotation?: OctraAnnotation<ASRContext, OctraAnnotationSegment>;
+  private _annotation?: OctraAnnotation<ASRContext, OctraAnnotationSegment>;
+
+  get annotation(): OctraAnnotation<ASRContext, OctraAnnotationSegment> | undefined {
+    return this._annotation;
+  }
+
+  set annotation(value: OctraAnnotation<ASRContext, OctraAnnotationSegment> | undefined) {
+    this._annotation = value;
+    this.rebuildSegmentIndexMap();
+  }
+
   tempAnnotation?: OctraAnnotation<ASRContext, OctraAnnotationSegment>;
   public name = '';
 
   // AUDIO
   protected audioPxW = 0;
-  protected hZoom = 0;
   protected audioChunk: AudioChunk | undefined;
   private subscrManager: SubscriptionManager<Subscription> = new SubscriptionManager<Subscription>();
 
@@ -232,6 +227,7 @@ export class AudioViewerService {
 
   set drawnSelection(value: AudioSelection | undefined) {
     this._drawnSelection = value;
+    this.lastDrawnSelectionKey = '';
   }
 
   // MOUSE
@@ -284,30 +280,21 @@ export class AudioViewerService {
   }
 
   set dragableBoundaryID(value: number) {
-    if (value > -1 && this._dragableBoundaryID === -1) {
-      // started
-      this.tempAnnotation = this.annotation?.clone();
-      this.subscrManager.add(
-        timer(0).subscribe({
-          next: () => {
-            this.redrawSegment(value);
-            this.drawAllBoundaries();
-            this.drawWholeSelection();
-          },
-        }),
-      );
+    const isStarting = value > -1 && this._dragableBoundaryID === -1;
+    this._dragableBoundaryID = value;
 
+    if (isStarting) {
+      this.tempAnnotation = this._annotation?.clone();
       if (this.refreshOnInternChanges) {
         this.redrawSegment(value);
       }
 
-      this._boundaryDragging.next({
+      this.emitInZone(this._boundaryDragging, {
         shiftPressed: this.shiftPressed,
         id: value,
         status: 'started',
       });
     }
-    this._dragableBoundaryID = value;
   }
 
   private _zoomY = 1;
@@ -324,7 +311,15 @@ export class AudioViewerService {
   }
 
   set zoomY(value: number) {
-    this._zoomY = value;
+    if (this._zoomY !== value) {
+      this._zoomY = value;
+      this.invalidateWaveformLineCaches();
+      if (this.layers?.background) {
+        this.ngZone.runOutsideAngular(() => {
+          this.layers?.background.batchDraw();
+        });
+      }
+    }
   }
 
   private _settings = new AudioViewerConfig();
@@ -343,9 +338,9 @@ export class AudioViewerService {
     return this._zoomX;
   }
 
-  private _minmaxarray: number[] = [];
+  private _minmaxarray: Float32Array = new Float32Array(0);
 
-  get minmaxarray(): number[] {
+  get minmaxarray(): ArrayLike<number> {
     return this._minmaxarray;
   }
 
@@ -358,8 +353,12 @@ export class AudioViewerService {
 
   public getNextItemID() {
     this.itemIDCounter++;
-    this.itemIDCounterChange.emit(this.itemIDCounter);
+    this.emitInZone(this.itemIDCounterChange, this.itemIDCounter);
     return this.itemIDCounter - 1;
+  }
+
+  private get rowHeight(): number {
+    return AudioViewerLayout.getRowHeight(this._settings);
   }
 
   constructor() {
@@ -369,6 +368,48 @@ export class AudioViewerService {
       id: number;
       shiftPressed?: boolean;
     }>();
+    this.playheadController = new PlayheadController(this.ngZone, () => ({
+      settings: this._settings,
+      audioChunk: this.audioChunk,
+      audioTCalculator: this.audioTCalculator,
+      playCursor: this.playcursor,
+      playHeadNode: this.canvasElements.playHead,
+      playHeadLayer: this.layers?.playhead,
+      innerWidth: this._innerWidth,
+      audioPxWidth: this.audioPxW,
+    }));
+  }
+
+  private emitInZone<T>(subject: EventEmitter<T> | Subject<T>, value: T) {
+    if (subject.observed) {
+      if (NgZone.isInAngularZone()) {
+        subject.next(value);
+      } else {
+        this.ngZone.run(() => {
+          subject.next(value);
+        });
+      }
+    }
+  }
+
+  private rebuildSegmentIndexMap() {
+    this.segmentIndexById.clear();
+    const items = this.currentLevel?.items;
+    if (!items) {
+      return;
+    }
+    for (let i = 0; i < items.length; i++) {
+      this.segmentIndexById.set(items[i].id, i);
+    }
+  }
+
+  private getSegmentIndexById(id: number): number {
+    const cached = this.segmentIndexById.get(id);
+    if (cached !== undefined && this.currentLevel?.items[cached]?.id === id) {
+      return cached;
+    }
+    this.rebuildSegmentIndexMap();
+    return this.segmentIndexById.get(id) ?? -1;
   }
 
   public initialize(
@@ -378,6 +419,9 @@ export class AudioViewerService {
     audioChunk: AudioChunk | undefined,
   ) {
     if (stageWidth && stageHeight && container && this.renderer) {
+      if (this.audioChunk !== audioChunk) {
+        this.lastWaveformCacheKey = '';
+      }
       this.konvaContainer = container;
       this.audioChunk = audioChunk;
       this.updateSize(stageWidth, stageHeight);
@@ -389,29 +433,36 @@ export class AudioViewerService {
         this.settings.lineheight = this.size.height - this.settings.margin.top - this.settings.margin.bottom;
       }
 
-      if (!this.stage) {
-        this.stage = new Konva.Stage({
-          container, // id of container <div>,
-          width: this.size!.width,
-          height: this.size!.height,
-        });
-        this.initializeLayers();
+      this.ngZone.runOutsideAngular(() => {
+        if (!this.stage) {
+          this.stage = new Konva.Stage({
+            container,
+            width: this.size!.width,
+            height: this.size!.height,
+          });
+          this.initializeLayers();
 
-        if (this.layers) {
-          for (const [, layer] of Object.entries(this.layers)) {
-            this.stage.add(layer);
+          if (this.layers) {
+            this.stage.add(
+              this.layers.background,
+              this.layers.overlay,
+              this.layers.selection,
+              this.layers.boundaries,
+              this.layers.playhead,
+              this.layers.mouseCaret,
+              this.layers.scrollBars,
+            );
           }
+        } else {
+          this.stage.width(this.size!.width);
+          this.stage.height(this.size!.height);
         }
-      } else {
-        this.stage.width(this.size!.width);
-        this.stage.height(this.size!.height);
-      }
 
-      this.updateViewPort();
-      this.removeEventListenersFromContainer(container);
-      this.addEventListenersForContainer(container);
-
-      this.initializeStageContainer();
+        this.updateViewPort();
+        this.removeEventListenersFromContainer(container);
+        this.addEventListenersForContainer(container);
+        this.initializeStageContainer();
+      });
 
       this.shortcutsManager.clearShortcuts();
       this.shortcutsManager.registerShortcutGroup(this.settings.shortcuts);
@@ -419,93 +470,122 @@ export class AudioViewerService {
   }
 
   private showOnlyLinesInViewport() {
-    if (this.viewport && this.layers?.background) {
-      const lines = this.layers.background.find('.line');
-      let i = 0;
-      for (const line of lines) {
-        line.visible(this.isVisibleInView(line.x(), line.y(), line.width(), line.height()));
-        i++;
+    if (this.viewport && this.lineNodes.length > 0) {
+      const canCache = this.settings.multiLine && this.settings.cropping !== 'circle';
+      for (let i = 0; i < this.lineNodes.length; i++) {
+        const line = this.lineNodes[i];
+        const visible = this.isVisibleInView(line.x(), line.y(), line.width(), line.height());
+        if (line.visible() !== visible) {
+          line.visible(visible);
+        }
+        if (canCache) {
+          if (visible && !line.isCached() && line.width() > 0 && line.height() > 0) {
+            line.cache({
+              x: -1,
+              y: -1,
+              width: line.width() + 2,
+              height: line.height() + 2,
+              pixelRatio: window.devicePixelRatio || 1,
+            });
+          } else if (!visible && line.isCached()) {
+            line.clearCache();
+          }
+        }
       }
     }
   }
 
+  private invalidateWaveformLineCaches() {
+    for (let i = 0; i < this.lineNodes.length; i++) {
+      if (this.lineNodes[i].isCached()) {
+        this.lineNodes[i].clearCache();
+      }
+    }
+    this.showOnlyLinesInViewport();
+  }
+
   /**
-   * apply changes from custom change detection. Only items relevant because audioviewer can only view on level at the same time.
-   * @param changes
-   * @private
+   * apply changes from custom change detection. Only items relevant because audioviewer can only view one level at the same time.
    */
   public applyChanges(changes: AnnotationChange[], oldAnnotation: OctraAnnotation<ASRContext, OctraAnnotationSegment>) {
-    const getIndexOfSegmentID = (level: OctraAnnotationAnyLevel<OctraAnnotationSegment>, id: number) => {
-      return level.items.findIndex((a) => a.id === id);
+    this.rebuildSegmentIndexMap();
+
+    const affectedIds = new Set<number>();
+    const removedIds = new Set<number>();
+    const currentLevel = this.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment> | undefined;
+
+    const addWithNeighbours = (id: number) => {
+      if (!currentLevel) {
+        return;
+      }
+      affectedIds.add(id);
+      const idx = this.getSegmentIndexById(id);
+      if (idx > -1) {
+        const rightNeighbour = currentLevel.getRightSibling(idx);
+        if (rightNeighbour) {
+          affectedIds.add(rightNeighbour.id);
+        }
+        const leftNeighbour = currentLevel.getLeftSibling(idx);
+        if (leftNeighbour) {
+          affectedIds.add(leftNeighbour.id);
+        }
+      }
     };
 
-    const checkNeighbours = (item: AnnotationAnySegment) => {
-      const currentLevel = (this.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment>)!;
-      const rightNeighbour = currentLevel.getRightSibling(getIndexOfSegmentID(currentLevel, item.id));
-      if (rightNeighbour) {
-        this.removeSegmentFromCanvas(rightNeighbour.id);
-        this.addNewSegmentOnCanvas(rightNeighbour.id);
-      }
-
-      const leftNeighbour = currentLevel.getLeftSibling(getIndexOfSegmentID(currentLevel, item.id));
-      if (leftNeighbour) {
-        this.removeSegmentFromCanvas(leftNeighbour.id);
-        this.addNewSegmentOnCanvas(leftNeighbour.id);
-      }
-    };
     for (const change of changes) {
-      if (change.type === 'change') {
-        if (change.item?.new) {
-          // item changed
-          this.removeSegmentFromCanvas(change.item.new.id);
-          this.addNewSegmentOnCanvas(change.item.new.id);
-
-          checkNeighbours(change.item.new);
-        }
-      } else if (change.type === 'add') {
-        if (change.item?.new) {
-          this.addNewSegmentOnCanvas(change.item.new.id);
-          checkNeighbours(change.item.new);
-        }
-      } else if (change.type === 'remove') {
-        if (change.item?.old) {
-          this.removeSegmentFromCanvas(change.item.old.id);
-          const oldLevel = oldAnnotation.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment>;
-          const oldLeft = oldLevel.getLeftSibling(getIndexOfSegmentID(oldLevel, change!.item!.old!.id!))! as OctraAnnotationSegment;
+      if (change.type === 'change' && change.item?.new) {
+        addWithNeighbours(change.item.new.id);
+      } else if (change.type === 'add' && change.item?.new) {
+        addWithNeighbours(change.item.new.id);
+      } else if (change.type === 'remove' && change.item?.old) {
+        removedIds.add(change.item.old.id);
+        const oldLevel = oldAnnotation?.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment> | undefined;
+        if (oldLevel) {
+          const oldIdx = oldLevel.items.findIndex((a) => a.id === change.item!.old!.id);
+          const oldLeft = oldIdx > -1 ? (oldLevel.getLeftSibling(oldIdx) as OctraAnnotationSegment | undefined) : undefined;
           if (oldLeft) {
-            checkNeighbours(oldLeft);
+            addWithNeighbours(oldLeft.id);
           }
         }
       }
     }
 
-    if (this.currentLevel && oldAnnotation && this.currentLevel.id !== oldAnnotation.currentLevel.id) {
-      this.refresh();
-    }
+    this.ngZone.runOutsideAngular(() => {
+      for (const id of removedIds) {
+        this.removeSegmentFromCanvas(id);
+      }
+      for (const id of affectedIds) {
+        if (!removedIds.has(id)) {
+          this.removeSegmentFromCanvas(id);
+          this.addNewSegmentOnCanvas(id);
+        }
+      }
 
-    this.bringToFront('#timeStamps');
-    this.bringToFront('.line-selections');
-    this.layers?.overlay.batchDraw();
-    this.layers?.boundaries.batchDraw();
+      if (this.currentLevel && oldAnnotation && this.currentLevel.id !== oldAnnotation.currentLevel.id) {
+        this.refresh();
+      }
+
+      this.bringTimeStampsToFront();
+      this.layers?.overlay.batchDraw();
+      this.layers?.boundaries.batchDraw();
+    });
   }
 
-  private bringToFront(name: string) {
-    this.layers?.overlay.find(name).map((a) => {
-      // selections to foreground
-      a.zIndex((this.layers?.overlay.children?.length ?? 1) - 1);
-      return a;
-    });
+  private bringTimeStampsToFront() {
+    if (this.timeStampShape && this.timeStampShape.getParent()) {
+      this.timeStampShape.moveToTop();
+    }
   }
 
   public getPixelPerSecond(secondsPerLine: number) {
     if (this.innerWidth !== undefined) {
-      if (secondsPerLine !== undefined) {
-        if (this.audioChunk?.time && this.audioChunk.time.duration.seconds < secondsPerLine) {
+      if (secondsPerLine !== undefined && secondsPerLine > 0) {
+        if (this.audioChunk?.time && this.audioChunk.time.duration.seconds > 0 && this.audioChunk.time.duration.seconds < secondsPerLine) {
           return this.innerWidth / this.audioChunk.time.duration.seconds;
         }
         return this.innerWidth / secondsPerLine;
       } else {
-        console.error(`secondsPerLine is undefined or undefined!`);
+        console.error(`secondsPerLine is undefined or <= 0!`);
       }
       return this.innerWidth / 5;
     }
@@ -524,7 +604,8 @@ export class AudioViewerService {
       ) {
         const playpos = this.audioChunk?.absolutePlayposition.clone();
         const drawnSelection = this.drawnSelection?.clone();
-        const viewport = this.viewport;
+        const previousViewportY = this.viewport?.y ?? 0;
+
         this.initialize(newWidth, newHeight, this.konvaContainer, this.audioChunk);
         this.settings.pixelPerSec = this.getPixelPerSecond(this.secondsPerLine);
         await this.initializeSettings();
@@ -536,70 +617,106 @@ export class AudioViewerService {
           }
           this.drawnSelection = drawnSelection;
         }
-        this.scrollToAbsY(viewport!.y!);
-        this.bringToFront('#timeStamps');
-        this.bringToFront('.line-selections');
 
+        this.scrollToAbsY(previousViewportY);
+        this.bringTimeStampsToFront();
         this.drawWholeSelection();
-        this.updatePlayCursor();
-        this.layers?.playhead.draw();
+        this.playheadController.syncImmediate(true);
       }
     } catch (e) {
-      //ignore
       console.error(e);
     }
   };
 
   public initializeView() {
     if (this.currentLevel && this.currentLevel.items.length > 0 && this.stage && this.size?.height && this.layers) {
-      this.stage.height(this.size.height);
-
-      for (const [, value] of Object.entries(this.layers)) {
-        value.removeChildren();
-      }
-
-      if (this.settings.cropping === 'circle' && this.innerWidth !== undefined) {
-        this.settings.lineheight = this.innerWidth;
-        const circleWidth = this.innerWidth - 5;
-        this.croppingData = {
-          x: circleWidth / 2 + 2 + this.settings.margin.left,
-          y: circleWidth / 2 + 2 + this.settings.margin.top,
-          radius: circleWidth / 2,
-        };
-      }
-
-      const addSingleLineOnly = () => {
-        if (this.innerWidth !== undefined) {
-          const line = this.createLine(new Size(this.innerWidth, this.settings.lineheight), new Position(this.settings.margin.left, 0), 0);
-          this.layers?.background.add(line);
-          this.canvasElements.lastLine = line;
+      this.ngZone.runOutsideAngular(() => {
+        if (!this.stage || !this.size?.height || !this.layers) {
+          return;
         }
-      };
 
-      if (this.settings.multiLine && this.audioChunk!.time!.duration.seconds > this.secondsPerLine) {
-        let lineWidth = this.innerWidth;
+        // Stop any running playhead animation before rebuilding layers
+        this.playheadController.stop();
 
-        if (lineWidth !== undefined) {
-          const numOfLines = Math.ceil(this.AudioPxWidth / lineWidth);
-          let y = 0;
-          if (numOfLines > 1) {
-            let drawnWidth = 0;
-            for (let i = 0; i < numOfLines - 1; i++) {
-              const line = this.createLine(new Size(lineWidth, this.settings.lineheight), new Position(this.settings.margin.left, y), i);
-              line.listening(false);
-              line.visible(this.isVisibleInView(line.x(), line.y(), line.width(), line.height()));
+        this.stage.height(this.size.height);
 
-              this.layers.background.add(line);
-              y += this.settings.lineheight + this.settings.margin.top + this.settings.margin.bottom;
-              this.canvasElements.lastLine = line;
-              drawnWidth += lineWidth;
-            }
-            // add last line
-            lineWidth = this.AudioPxWidth - drawnWidth;
-            if (lineWidth > 0) {
-              const line = this.createLine(new Size(lineWidth, this.settings.lineheight), new Position(this.settings.margin.left, y), numOfLines - 1);
-              this.layers.background.add(line);
-              this.canvasElements.lastLine = line;
+        // Destroy (not just remove) all children to release Konva internal listeners & caches
+        for (const [, layer] of Object.entries(this.layers)) {
+          layer.destroyChildren();
+          layer.y(0);
+        }
+
+        // Reset direct node caches
+        this.lineNodes = [];
+        this.selectionRectNodes = [];
+        this.segmentNodes.clear();
+        this.boundaryNodes.clear();
+        this.segmentsRootGroup = undefined;
+        this.overlayRootContainer = undefined;
+        this.boundaryRootContainer = undefined;
+        this.timeStampShape = undefined;
+        this.canvasElements.lastLine = undefined;
+        this.canvasElements.scrollBar = undefined;
+        this.canvasElements.scrollbarSelector = undefined;
+        this.lastDrawnSelectionKey = '';
+        this.updateViewPort();
+
+        if (this.settings.cropping === 'circle' && this.innerWidth !== undefined) {
+          this.settings.lineheight = this.innerWidth;
+          const circleWidth = this.innerWidth - 5;
+          this.croppingData = {
+            x: circleWidth / 2 + 2 + this.settings.margin.left,
+            y: circleWidth / 2 + 2 + this.settings.margin.top,
+            radius: circleWidth / 2,
+          };
+        }
+
+        const rowH = this.rowHeight;
+        const addSingleLineOnly = () => {
+          if (this.innerWidth !== undefined) {
+            const line = this.createLine(new Size(this.innerWidth, this.settings.lineheight), new Position(this.settings.margin.left, 0), 0);
+            line.listening(false);
+            this.layers?.background.add(line);
+            this.lineNodes.push(line);
+            this.canvasElements.lastLine = line;
+          }
+        };
+
+        if (this.settings.multiLine && this.audioChunk!.time!.duration.seconds > this.secondsPerLine) {
+          let lineWidth = this.innerWidth;
+
+          if (lineWidth !== undefined && lineWidth > 0) {
+            const numOfLines = Math.ceil(this.AudioPxWidth / lineWidth);
+            let y = 0;
+            if (numOfLines > 1) {
+              let drawnWidth = 0;
+              for (let i = 0; i < numOfLines - 1; i++) {
+                const line = this.createLine(new Size(lineWidth, this.settings.lineheight), new Position(this.settings.margin.left, y), i);
+                line.listening(false);
+                line.visible(this.isVisibleInView(line.x(), line.y(), line.width(), line.height()));
+
+                this.layers.background.add(line);
+                this.lineNodes.push(line);
+                y += rowH;
+                this.canvasElements.lastLine = line;
+                drawnWidth += lineWidth;
+              }
+              // add last line
+              lineWidth = this.AudioPxWidth - drawnWidth;
+              if (lineWidth > 0) {
+                const line = this.createLine(
+                  new Size(lineWidth, this.settings.lineheight),
+                  new Position(this.settings.margin.left, y),
+                  numOfLines - 1,
+                );
+                line.listening(false);
+                line.visible(this.isVisibleInView(line.x(), line.y(), line.width(), line.height()));
+                this.layers.background.add(line);
+                this.lineNodes.push(line);
+                this.canvasElements.lastLine = line;
+              }
+            } else {
+              addSingleLineOnly();
             }
           } else {
             addSingleLineOnly();
@@ -607,118 +724,117 @@ export class AudioViewerService {
         } else {
           addSingleLineOnly();
         }
-      } else {
-        addSingleLineOnly();
-      }
 
-      // this.layers.background.batchDraw();
-      this.updateAllSegments();
+        // Cache currently visible multiline waveform groups for fast scrolling
+        this.showOnlyLinesInViewport();
 
-      let y = 0;
-      let lineWidth = this.innerWidth!;
-      const numOfLines = Math.ceil(this.AudioPxWidth / lineWidth);
+        // Initialize segments, timestamps, and boundaries
+        this.updateAllSegments(true);
 
-      let drawnWidth = 0;
-      const selectionGroup = new Konva.Group({
-        name: 'line-selections',
-      });
+        // Initialize dedicated selection layer (separate from overlay so selection drags never redraw segments/transcripts)
+        let y = 0;
+        let lineWidth = this.innerWidth!;
+        const numOfLines = Math.max(1, this.getNumberOfLines());
 
-      for (let i = 0; i < numOfLines - 1; i++) {
-        const selectElem = this.createLineSelectionGroup(
-          new Size(lineWidth, this.settings.lineheight),
-          new Position(this.settings.margin.left, y),
-          i,
-        );
-
-        selectionGroup.add(selectElem);
-        y += this.settings.lineheight + this.settings.margin.top + this.settings.margin.bottom;
-        drawnWidth += lineWidth;
-      }
-
-      // add last line
-      lineWidth = this.AudioPxWidth - drawnWidth;
-      if (lineWidth > 0) {
-        const selectElem = this.createLineSelectionGroup(
-          new Size(lineWidth, this.settings.lineheight),
-          new Position(this.settings.margin.left, y),
-          numOfLines - 1,
-        );
-        selectionGroup.add(selectElem);
-      }
-
-      this.layers.overlay.add(selectionGroup);
-      this.layers.overlay.batchDraw();
-
-      this.canvasElements.playHead = this.createLinePlayCursor();
-      if (this.settings.selection.enabled) {
-        this.layers.playhead.add(this.canvasElements.playHead);
-      }
-
-      this.canvasElements.mouseCaret = this.createLineMouseCaret();
-      this.layers.playhead.add(this.canvasElements.mouseCaret);
-
-      if (this.settings.cropping === 'circle' && this.croppingData !== undefined) {
-        const cropGroup = this.createCropContainer();
-        this.layers.playhead.removeChildren();
-        this.canvasElements.mouseCaret.position({
-          x: this.croppingData.radius + 2,
-          y: 2,
+        let drawnWidth = 0;
+        const selectionGroup = new Konva.Group({
+          name: 'line-selections',
+          listening: false,
         });
 
-        cropGroup.add(this.canvasElements.playHead);
-        cropGroup.add(this.canvasElements.mouseCaret);
-        this.layers.playhead.add(cropGroup);
-      }
-
-      if (this.settings.scrollbar.enabled) {
-        this.canvasElements.scrollBar = this.createScrollBar();
-        if (this.canvasElements?.scrollBar !== undefined) {
-          this.layers.scrollBars.add(this.canvasElements.scrollBar);
+        for (let i = 0; i < numOfLines - 1; i++) {
+          const selectElem = this.createLineSelectionGroup(
+            new Size(lineWidth, this.settings.lineheight),
+            new Position(this.settings.margin.left, y),
+          );
+          selectionGroup.add(selectElem);
+          y += rowH;
+          drawnWidth += lineWidth;
         }
-      }
 
-      this.stage.batchDraw();
-      this.onInitialized.next();
+        // add last line selection
+        lineWidth = this.AudioPxWidth - drawnWidth;
+        if (lineWidth > 0) {
+          const selectElem = this.createLineSelectionGroup(
+            new Size(lineWidth, this.settings.lineheight),
+            new Position(this.settings.margin.left, y),
+          );
+          selectionGroup.add(selectElem);
+        }
+
+        this.layers.selection.add(selectionGroup);
+
+        // Playhead on its own dedicated layer
+        this.canvasElements.playHead = this.createLinePlayCursor();
+        if (this.settings.cropping === 'circle' && this.croppingData !== undefined) {
+          const playHeadCropGroup = this.createCropContainer();
+          if (this.settings.selection.enabled) {
+            playHeadCropGroup.add(this.canvasElements.playHead);
+          }
+          this.layers.playhead.add(playHeadCropGroup);
+        } else if (this.settings.selection.enabled) {
+          this.layers.playhead.add(this.canvasElements.playHead);
+        }
+        this.playheadController.attach(this.layers.playhead);
+
+        // Mouse caret on its own dedicated layer
+        this.canvasElements.mouseCaret = this.createLineMouseCaret();
+        if (this.settings.cropping === 'circle' && this.croppingData !== undefined) {
+          const caretCropGroup = this.createCropContainer();
+          this.canvasElements.mouseCaret.position({
+            x: this.croppingData.radius + 2,
+            y: 2,
+          });
+          caretCropGroup.add(this.canvasElements.mouseCaret);
+          this.layers.mouseCaret.add(caretCropGroup);
+        } else {
+          this.layers.mouseCaret.add(this.canvasElements.mouseCaret);
+        }
+
+        if (this.settings.scrollbar.enabled) {
+          this.canvasElements.scrollBar = this.createScrollBar();
+          if (this.canvasElements?.scrollBar !== undefined) {
+            this.layers.scrollBars.add(this.canvasElements.scrollBar);
+          }
+        }
+
+        this.playheadController.syncImmediate(false);
+        this.stage.batchDraw();
+      });
+
+      this.emitInZone(this.onInitialized, undefined);
     } else {
       console.error(`transcriptionLevel is undefined`);
     }
   }
 
   public updateLines = () => {
-    if (this.layers?.background && this.layers?.overlay) {
-      const lines: Group[] | undefined = this.layers.background.find('.line');
-      const lineSelections: Group[] | undefined = this.layers.overlay.find('.line-selection');
+    if (this.layers?.background && this.layers?.selection && this.innerWidth !== undefined) {
+      this.ngZone.runOutsideAngular(() => {
+        const lines = this.lineNodes;
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const isLastMultiLine = lines.length > 1 && i === lines.length - 1;
+          const targetWidth = isLastMultiLine ? this.AudioPxWidth % this.innerWidth! : this.innerWidth!;
+          line.width(targetWidth);
 
-      if (this.innerWidth !== undefined) {
-        if (lines && lineSelections) {
-          // check all lines but the last one
-          for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
-            const lineSelection = lineSelections[i];
-            line.width(this.innerWidth);
-            lineSelection.width(this.innerWidth);
-            const geometrics = line.getChildren();
-            for (let j = 0; j < geometrics.length; j++) {
-              const elem = geometrics[j];
-              if ((lines.length > 1 && i < lines.length - 1) || lines.length === 1) {
-                elem.width(this.innerWidth);
-              } else {
-                const width = this.AudioPxWidth % this.innerWidth;
-                line.width(width);
-                // last line
-                elem.width(width);
-              }
-            }
-
-            line.visible(this.isVisibleInView(line.x(), line.y(), line.width(), line.height()));
+          const geometrics = line.getChildren();
+          for (let j = 0; j < geometrics.length; j++) {
+            geometrics[j].width(targetWidth);
           }
+
+          if (line.isCached()) {
+            line.clearCache();
+          }
+          line.visible(this.isVisibleInView(line.x(), line.y(), line.width(), line.height()));
         }
 
-        const scrollbars = this.layers?.scrollBars.find('#scrollBar');
-        if (scrollbars !== undefined && scrollbars.length > 0) {
-          scrollbars[0].x(this.innerWidth + this.settings.margin.left);
+        if (this.canvasElements.scrollBar) {
+          this.canvasElements.scrollBar.x(this.innerWidth! + this.settings.margin.left);
         }
-      }
+        this.layers?.background.batchDraw();
+        this.layers?.scrollBars.batchDraw();
+      });
     }
   };
 
@@ -734,35 +850,64 @@ export class AudioViewerService {
   }
 
   public scrollToAbsY(absY: number) {
-    if (this.canvasElements !== undefined && this.canvasElements.lastLine !== undefined) {
-      const deltaY = absY / (this.canvasElements.lastLine.y() + this.canvasElements.lastLine.height());
-      this.scrollWithDeltaY(-deltaY);
+    if (this.canvasElements?.lastLine !== undefined) {
+      const totalHeight = this.canvasElements.lastLine.y() + this.canvasElements.lastLine.height();
+      if (totalHeight > 0) {
+        const clampedAbsY = Math.max(0, Math.min(absY, Math.max(0, totalHeight - (this.size?.height ?? 0))));
+        const deltaY = clampedAbsY / totalHeight;
+        this.scrollWithDeltaY(-deltaY);
+
+        if (this.canvasElements.scrollbarSelector && this.canvasElements.scrollBar) {
+          const barHeight = this.canvasElements.scrollBar.height();
+          const maxSelectorY = Math.max(0, barHeight - this.canvasElements.scrollbarSelector.height());
+          const targetY = Math.max(0, Math.min(deltaY * barHeight, maxSelectorY));
+          if (this.canvasElements.scrollbarSelector.y() !== targetY) {
+            this.canvasElements.scrollbarSelector.y(targetY);
+            this.ngZone.runOutsideAngular(() => {
+              this.layers?.scrollBars.batchDraw();
+            });
+          }
+        }
+      }
     }
   }
 
   public scrollToUnit(id: number) {
-    const unitIndex = this.currentLevel?.items?.findIndex((a) => a.id === id) ?? 0;
-    const leftNeighbour = unitIndex > 0 ? (this.currentLevel.items[unitIndex - 1] as OctraAnnotationSegment) : undefined;
-    const maxRows = Math.ceil(this.audioTCalculator.audioPxWidth / this._innerWidth);
-    const rowHeight = this._settings.lineheight + this.settings.margin.top + this.settings.margin.bottom;
-    const maxAbsY = maxRows * rowHeight;
-    let calculatesAbsY = 0;
-
-    if (leftNeighbour) {
-      const absXUnit = this.audioTCalculator.samplestoAbsX(leftNeighbour.time);
-      const rowIndex = Math.floor(absXUnit / this._innerWidth);
-      const absY = rowIndex * rowHeight;
-      calculatesAbsY = absY + this.viewport.height > maxAbsY && this.viewport.height < maxAbsY ? maxAbsY - this.viewport.height : absY;
+    if (!this.currentLevel?.items?.length || !this.audioTCalculator || !this._innerWidth || !this.viewport) {
+      return;
     }
 
-    this.scrollToAbsY(calculatesAbsY);
-    this.canvasElements.scrollbarSelector.y((calculatesAbsY / maxAbsY) * this.viewport.height);
+    const unitIndex = this.getSegmentIndexById(id);
+    const resolvedIndex = unitIndex > -1 ? unitIndex : 0;
+    const leftNeighbour = resolvedIndex > 0 ? (this.currentLevel.items[resolvedIndex - 1] as OctraAnnotationSegment) : undefined;
+    const maxRows = Math.ceil(this.audioTCalculator.audioPxWidth / this._innerWidth);
+    const rowH = this.rowHeight;
+    const maxAbsY = maxRows * rowH;
+    let calculatedAbsY = 0;
+
+    if (leftNeighbour && maxAbsY > 0) {
+      const absXUnit = this.audioTCalculator.samplestoAbsX(leftNeighbour.time);
+      const rowIndex = Math.floor(absXUnit / this._innerWidth);
+      const absY = rowIndex * rowH;
+      calculatedAbsY = absY + this.viewport.height > maxAbsY && this.viewport.height < maxAbsY ? maxAbsY - this.viewport.height : absY;
+    }
+
+    this.scrollToAbsY(calculatedAbsY);
+    if (this.canvasElements.scrollbarSelector && maxAbsY > 0) {
+      const maxSelectorY = Math.max(0, this.viewport.height - this.canvasElements.scrollbarSelector.height());
+      const targetSelectorY = Math.max(0, Math.min((calculatedAbsY / maxAbsY) * this.viewport.height, maxSelectorY));
+      this.canvasElements.scrollbarSelector.y(targetSelectorY);
+      this.ngZone.runOutsideAngular(() => {
+        this.layers?.scrollBars.batchDraw();
+      });
+    }
   }
 
   async onSecondsPerLineChanged(secondsPerLine: number) {
     try {
       this.secondsPerLine = secondsPerLine;
       this.settings.pixelPerSec = this.getPixelPerSecond(this.secondsPerLine);
+      this.lastWaveformCacheKey = '';
       await this.initializeSettings();
       this.initializeView();
     } catch (error) {
@@ -782,27 +927,21 @@ export class AudioViewerService {
   }
 
   public onPlaybackStarted() {
-    if (this.animation.playHead && !this.animation.playHead.isRunning()) {
-      this.animation.playHead.start();
-    }
+    this.playheadController.start();
   }
 
   public onPlaybackPaused() {
-    if (this.animation.playHead !== undefined) {
-      this.animation.playHead.stop();
-    }
+    this.playheadController.stop();
   }
 
   public onPlaybackStopped() {
-    this.animation.playHead?.stop();
-    this.updatePlayCursor();
-    this.layers?.playhead.draw();
+    this.playheadController.stop();
+    this.playheadController.syncImmediate(true);
   }
 
   public onPlaybackEnded() {
-    this.animation.playHead?.stop();
-    this.updatePlayCursor();
-    this.layers?.playhead.draw();
+    this.playheadController.stop();
+    this.playheadController.syncImmediate(true);
   }
 
   private createLineBackground(line: Konva.Group, size: Size) {
@@ -811,6 +950,9 @@ export class AudioViewerService {
       width: size.width,
       height: size.height,
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
     line.add(container);
   }
@@ -822,11 +964,14 @@ export class AudioViewerService {
       width: size.width,
       height: size.height,
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
     line.add(frame);
   }
 
-  private createLineSelection(line: Konva.Group, size: Size) {
+  private createLineSelection(line: Konva.Group, size: Size): Konva.Rect {
     const frame = new Konva.Rect({
       name: 'selection',
       opacity: 0.2,
@@ -834,8 +979,12 @@ export class AudioViewerService {
       width: 0,
       height: size.height,
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
     line.add(frame);
+    return frame;
   }
 
   private createLineGrid(line: Konva.Group, size: Size) {
@@ -847,17 +996,15 @@ export class AudioViewerService {
       height: size.height,
       sceneFunc: this.sceneFuncGrid,
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
-    frame.perfectDrawEnabled(false);
     line.add(frame);
   }
 
   private sceneFuncGrid = (context: Konva.Context, shape: Konva.Shape) => {
     if (this.layers !== undefined && this.stage !== undefined && this.audioManager !== undefined && this.audioTCalculator !== undefined) {
-      const position = {
-        x: 0,
-        y: 0,
-      };
       const pxPerSecond = Math.round(this.audioTCalculator.samplestoAbsX(new SampleUnit(this.audioManager.sampleRate, this.audioManager.sampleRate)));
 
       if (pxPerSecond >= 5) {
@@ -865,20 +1012,18 @@ export class AudioViewerService {
         const vZoom = Math.round((this.settings.lineheight - timeLineHeight) / this.grid.horizontalLines);
 
         if (pxPerSecond > 0 && vZoom > 0) {
-          // --- get the appropriate context
+          const maxWidth = shape.width() - (this.settings.margin.left + this.settings.margin.right);
+          const maxHeight = this.settings.lineheight - timeLineHeight;
+
           context.beginPath();
-
-          // set horizontal lines
-          for (let y = Math.round(vZoom / 2); y < this.settings.lineheight - timeLineHeight; y = y + vZoom) {
-            context.moveTo(position.x, y + position.y);
-            context.lineTo(position.x + shape.width() - (this.settings.margin.left + this.settings.margin.right), y + position.y);
+          for (let y = Math.round(vZoom / 2); y < maxHeight; y += vZoom) {
+            context.moveTo(0, y);
+            context.lineTo(maxWidth, y);
           }
-          // set vertical lines
-          for (let x = pxPerSecond; x < shape.width() - (this.settings.margin.left + this.settings.margin.right); x = x + pxPerSecond) {
-            context.moveTo(position.x + x, position.y);
-            context.lineTo(position.x + x, position.y + this.settings.lineheight - timeLineHeight);
+          for (let x = pxPerSecond; x < maxWidth; x += pxPerSecond) {
+            context.moveTo(x, 0);
+            context.lineTo(x, maxHeight);
           }
-
           context.stroke();
           context.fillStrokeShape(shape);
         }
@@ -892,6 +1037,7 @@ export class AudioViewerService {
       x: this.settings.margin.left - this.settings.playcursor.width / 2,
       y: 0,
       transformsEnabled: 'position',
+      listening: false,
     });
 
     const frame = new Konva.Rect({
@@ -900,6 +1046,9 @@ export class AudioViewerService {
       height: this.settings.lineheight,
       opacity: 0.25,
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
 
     const caret = new Konva.Line({
@@ -907,14 +1056,13 @@ export class AudioViewerService {
       stroke: 'black',
       strokeWidth: 2,
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
 
     group.add(frame);
     group.add(caret);
-
-    if (this.layers !== undefined) {
-      this.animation.playHead = new Konva.Animation(this.doPlayHeadAnimation, this.layers.playhead);
-    }
 
     return group;
   }
@@ -927,6 +1075,7 @@ export class AudioViewerService {
       width: size.width,
       height: size.height,
       transformsEnabled: 'position',
+      listening: false,
     });
 
     let lineGroup = result;
@@ -953,6 +1102,7 @@ export class AudioViewerService {
         shadowBlur: 5,
         shadowOffset: { x: 2.5, y: 0 },
         shadowOpacity: 1,
+        listening: false,
       });
       result.add(shadowCircle);
       result.add(lineGroup);
@@ -962,6 +1112,7 @@ export class AudioViewerService {
         x: this.croppingData.x,
         y: this.croppingData.y,
         radius: this.croppingData.radius,
+        listening: false,
       });
       result.add(borderedCircle);
     }
@@ -969,13 +1120,15 @@ export class AudioViewerService {
     return result;
   }
 
-  private createLineSelectionGroup(size: Size, position: Position, lineNum: number): Konva.Group {
+  private createLineSelectionGroup(size: Size, position: Position): Konva.Group {
     const result = new Konva.Group({
       name: 'line-selection',
       x: position.x,
       y: position.y,
       width: size.width,
       height: size.height,
+      transformsEnabled: 'position',
+      listening: false,
     });
 
     let lineGroup = result;
@@ -983,34 +1136,11 @@ export class AudioViewerService {
     if (this.settings.cropping === 'circle' && this.innerWidth !== undefined) {
       lineGroup = this.createCropContainer();
       size = new Size(this.innerWidth, this.innerWidth);
-    }
-
-    this.createLineSelection(lineGroup, size);
-
-    if (this.settings.cropping === 'circle' && this.croppingData !== undefined) {
-      const shadowCircle = new Konva.Circle({
-        stroke: '#555555',
-        strokeWidth: 1,
-        x: this.croppingData.x,
-        y: this.croppingData.y,
-        radius: this.croppingData.radius,
-        shadowColor: 'gray',
-        shadowEnabled: true,
-        shadowBlur: 5,
-        shadowOffset: { x: 2.5, y: 0 },
-        shadowOpacity: 1,
-      });
-      result.add(shadowCircle);
       result.add(lineGroup);
-      const borderedCircle = new Konva.Circle({
-        stroke: '#555555',
-        strokeWidth: 1,
-        x: this.croppingData.x,
-        y: this.croppingData.y,
-        radius: this.croppingData.radius,
-      });
-      result.add(borderedCircle);
     }
+
+    const selectionRect = this.createLineSelection(lineGroup, size);
+    this.selectionRectNodes.push(selectionRect);
 
     return result;
   }
@@ -1025,261 +1155,255 @@ export class AudioViewerService {
         this.sceneFuncSignal(context, shape, lineNum);
       },
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
     line.add(frame);
   }
 
   private sceneFuncSignal = (context: Konva.Context, shape: Konva.Shape, lineNum: number) => {
-    if (this.layers !== undefined && this.stage !== undefined && this.innerWidth) {
+    if (this.layers !== undefined && this.stage !== undefined && this.innerWidth && this._minmaxarray.length > 0) {
       const timeLineHeight = this.settings.timeline.enabled ? this.settings.timeline.height : 0;
       const midline = Math.round((this.settings.lineheight - timeLineHeight) / 2);
       const absXPos = lineNum * this.innerWidth;
-
       const zoomX = this.zoomX;
       const zoomY = this.zoomY;
+      const roundValues = this.settings.roundValues;
+      const mm = this._minmaxarray;
+      const mmLen = mm.length;
+      const width = shape.width();
 
-      const position = {
-        x: 0,
-        y: 0,
-      };
+      const firstVal = absXPos < mmLen ? mm[absXPos] : 0;
       context.beginPath();
-      context.moveTo(position.x, position.y + midline - this.minmaxarray[absXPos]);
+      context.moveTo(0, midline - firstVal * zoomY);
 
-      if (!(midline === null || midline === undefined) && !(zoomY === null || zoomY === undefined)) {
-        for (let x = 0; x + absXPos < absXPos + shape.width(); x++) {
-          const xDraw = !this.settings.roundValues ? position.x + x * zoomX : Math.round(position.x + x * zoomX);
-          const yDraw = !this.settings.roundValues
-            ? position.y + midline - this.minmaxarray[x + absXPos] * zoomY
-            : Math.round(position.y + midline - this.minmaxarray[x + absXPos] * zoomY);
+      for (let x = 0; x < width; x++) {
+        const idx = x + absXPos;
+        const val = idx < mmLen ? mm[idx] : 0;
+        const rawX = x * zoomX;
+        const rawY = midline - val * zoomY;
+        const xDraw = roundValues ? Math.round(rawX) : rawX;
+        const yDraw = roundValues ? Math.round(rawY) : rawY;
 
-          if (!isNaN(yDraw) && !isNaN(xDraw)) {
-            context.lineTo(xDraw, yDraw);
-          } else {
-            context.lineTo(x, midline);
-          }
-        }
-      } else {
-        if (midline === undefined || midline === undefined) {
-          throw Error('midline is undefined!');
-        } else if (zoomY === undefined || zoomY === undefined) {
-          throw Error('ZoomY is undefined!');
+        if (!Number.isNaN(yDraw) && !Number.isNaN(xDraw)) {
+          context.lineTo(xDraw, yDraw);
+        } else {
+          context.lineTo(x, midline);
         }
       }
-      context.fillStrokeShape(shape);
-    }
-  };
 
-  private doPlayHeadAnimation = () => {
-    this.updatePlayCursor();
+      context.strokeShape(shape);
+    }
   };
 
   public updatePlayCursor = () => {
-    if (
-      this.settings.selection.enabled &&
-      this.audioChunk &&
-      this.canvasElements?.playHead &&
-      this.audioTCalculator &&
-      this.audioChunk.relativePlayposition &&
-      this.PlayCursor
-    ) {
-      let currentAbsX = this.audioTCalculator.samplestoAbsX(this.audioChunk.relativePlayposition);
-      const endAbsX = this.audioTCalculator.samplestoAbsX(this.audioChunk.time.end.sub(this.audioChunk.time.start));
-      currentAbsX = Math.min(currentAbsX, endAbsX - 1);
-      this.changePlayCursorAbsX(currentAbsX);
-
-      // get line of PlayCursor
-      const cursorPosition = this.getPlayCursorPositionOfLineByAbsX(this.PlayCursor.absX);
-      this.canvasElements.playHead.position(cursorPosition);
-    }
-  };
-
-  private changePlayCursorAbsX = (newValue: number) => {
-    if (this.audioChunk !== undefined && this.PlayCursor !== undefined && this.audioTCalculator !== undefined) {
-      this.PlayCursor.changeAbsX(newValue, this.audioTCalculator, this.AudioPxWidth, this.audioChunk);
-    }
+    this.playheadController.syncImmediate(false);
   };
 
   updateAllSegments(clearAll = false) {
-    const y = 0;
-    const segCanvasElements = this.layers?.overlay.find('.segments');
-    if (clearAll) {
-      segCanvasElements?.forEach((a) => a.destroy());
-      this.layers?.overlay.find('.segment').forEach((a) => a.destroy());
-    }
-
-    const segTimeLabels = this.layers?.overlay.find('#timeStamps');
-    if (clearAll) {
-      segTimeLabels?.forEach((a) => a.destroy());
-    }
-
-    if (clearAll && this.layers?.boundaries) {
-      this.layers.boundaries.destroyChildren();
-    }
-
-    if (this.innerWidth !== undefined) {
-      const maxLineWidth = this.innerWidth;
-      let numOfLines = Math.ceil(this.AudioPxWidth / maxLineWidth);
-      if (!this.settings.multiLine) {
-        numOfLines = 1;
+    this.ngZone.runOutsideAngular(() => {
+      if (
+        !this.innerWidth ||
+        this.audioManager === undefined ||
+        this.layers === undefined ||
+        this.layers.overlay === undefined ||
+        !this.currentLevel ||
+        this.currentLevel.items.length === 0 ||
+        this.audioChunk === undefined ||
+        !this.viewport ||
+        !this.size ||
+        this.audioTCalculator === undefined
+      ) {
+        return;
       }
 
-      if (
-        this.audioManager !== undefined &&
-        this.layers !== undefined &&
-        this.layers.overlay !== undefined &&
-        this.currentLevel &&
-        this.currentLevel.items.length > 0 &&
-        this.audioChunk !== undefined &&
-        this.viewport &&
-        this._innerWidth &&
-        this.size
-      ) {
+      if (clearAll || !this.segmentsRootGroup) {
+        // Clean full rebuild of overlay segments & timestamps (destroying nodes, no zombie groups)
+        this.layers.overlay.destroyChildren();
+        this.segmentNodes.clear();
+        this.timeStampShape = undefined;
+
         let root: Konva.Group | Konva.Layer = this.layers.overlay;
-
         if (this.settings.cropping === 'circle' && !this.settings.multiLine) {
-          const cropGroup = new Konva.Group({
-            clipFunc: (ctx) => {
-              if (this.croppingData !== undefined) {
-                ctx.arc(this.croppingData.x, this.croppingData.y, this.croppingData.radius, 0, Math.PI * 2, false);
-              }
-            },
-          });
-
+          const cropGroup = this.createCropContainer();
           this.layers.overlay.add(cropGroup);
           root = cropGroup;
         }
+        this.overlayRootContainer = root;
 
-        const { startIndex, endIndex } = getSegmentsOfRange(
-          this.currentLevel.items as OctraAnnotationSegment[],
-          this.audioChunk.time.start.clone(),
-          this.audioChunk.time.end.clone(),
-        );
-        const segments = this.currentLevel.items as OctraAnnotationSegment[];
+        this.segmentsRootGroup = new Konva.Group({
+          name: 'segments',
+          listening: false,
+        });
+        root.add(this.segmentsRootGroup);
 
-        const boundariesToDraw: {
-          x: number;
-          y: number;
-          num: number;
-          id: number;
-        }[] = [];
+        this.ensureTimeStampsShape();
+        this.syncVisibleSegments();
+        this.drawAllBoundaries();
+      } else {
+        // Incremental viewport sync (used on scroll / refresh) — reuses existing groups & boundaries
+        this.ensureTimeStampsShape();
+        this.syncVisibleSegments();
+        this.updateBoundaryVisibility();
+      }
 
-        if (this.audioTCalculator !== undefined && startIndex >= 0 && endIndex >= 0 && endIndex >= startIndex) {
-          const newShapes: (Group | Shape)[] = [];
+      this.bringTimeStampsToFront();
+      this.layers.overlay.batchDraw();
+      this.layers.boundaries.batchDraw();
+    });
+  }
 
-          for (let i = startIndex; i <= endIndex; i++) {
-            try {
-              const segment = segments[i];
-              const beginTime = i > 0 ? segments[i - 1].time.clone() : this.audioManager.createSampleUnit(0);
-              const start = beginTime.sub(this.audioChunk.time.start.clone());
-              const end = segment.time.sub(this.audioChunk.time.start.clone());
-              const absXStart = this.audioTCalculator.samplestoAbsX(start, this.audioChunk.time.duration);
-              const absXEnd = this.audioTCalculator.samplestoAbsX(end, this.audioChunk.time.duration);
+  private ensureTimeStampsShape() {
+    if (!this.settings.showTimePerLine || !this.layers?.overlay || !this.innerWidth || !this.size) {
+      return;
+    }
 
-              const yStart =
-                (this.innerWidth < this.AudioPxWidth ? Math.floor(absXStart / this.innerWidth) : 0) *
-                (this.settings.lineheight + this.settings.margin.top + this.settings.margin.bottom);
+    if (!this.timeStampShape || !this.timeStampShape.getParent()) {
+      const numOfLines = Math.max(1, this.getNumberOfLines());
+      this.timeStampShape = new Konva.Shape({
+        id: 'timeStamps',
+        width: this.innerWidth - 10,
+        height: this.size.height,
+        x: 5,
+        y: 5,
+        fontSize: 10,
+        fontFamily: 'Arial',
+        transformsEnabled: 'position',
+        perfectDrawEnabled: false,
+        shadowForStrokeEnabled: false,
+        listening: false,
+        sceneFunc: (context, shape) => {
+          this.timeLabelSceneFunction(numOfLines, context, shape);
+        },
+      });
+      this.layers.overlay.add(this.timeStampShape);
+    }
+  }
 
-              const yEnd =
-                (this.innerWidth < this.AudioPxWidth ? Math.ceil(absXEnd / this.innerWidth) : 0) *
-                (this.settings.lineheight + this.settings.margin.top + this.settings.margin.bottom);
+  /**
+   * Synchronizes segment Konva nodes with the current viewport in O(visible):
+   * - Destroys segments that scrolled out of view
+   * - Creates only newly visible segments
+   * - Never creates duplicate `.segments` wrapper groups
+   */
+  private syncVisibleSegments() {
+    if (
+      !this.innerWidth ||
+      !this.audioManager ||
+      !this.layers?.overlay ||
+      !this.currentLevel ||
+      this.currentLevel.items.length === 0 ||
+      !this.audioChunk ||
+      !this.viewport ||
+      !this.audioTCalculator ||
+      !this.segmentsRootGroup
+    ) {
+      return;
+    }
 
-              if (this.isVisibleInView(0, yStart, this._innerWidth!, yEnd - yStart === 0 ? this.settings.lineheight : yEnd - yStart)) {
-                const createdShapes = this.createSegmentOnCanvas(
-                  numOfLines,
-                  {
-                    index: i,
-                    segment: segments[i],
-                  },
-                  { start: startIndex, end: endIndex },
-                );
+    const numOfLines = Math.max(1, this.getNumberOfLines());
+    const segments = this.currentLevel.items as OctraAnnotationSegment[];
+    const { startIndex, endIndex } = getSegmentsOfRange(segments, this.audioChunk.time.start.clone(), this.audioChunk.time.end.clone());
 
-                if (createdShapes) {
-                  newShapes.push(createdShapes.overlayGroup);
-                }
+    if (startIndex < 0 || endIndex < 0 || endIndex < startIndex) {
+      return;
+    }
 
-                // draw boundary
-                if (
-                  segment.time.samples !== this.audioManager.resource.info.duration.samples &&
-                  segment.time.samples <= this.audioManager.resource.info.duration.samples
-                ) {
-                  let relX = 0;
-                  if (this.settings.multiLine) {
-                    relX = (absXStart % this.innerWidth) + this.settings.margin.left;
-                  } else {
-                    relX = absXStart + this.settings.margin.left;
-                  }
+    const rowH = this.rowHeight;
+    const chunkStart = this.audioChunk.time.start;
+    const chunkDuration = this.audioChunk.time.duration;
+    const visibleIds = new Set<number>();
+    const newShapes: Group[] = [];
 
-                  boundariesToDraw.push({
-                    x: relX,
-                    y: yStart,
-                    num: i,
-                    id: segment.id,
-                  });
-                }
-              }
-            } catch (e) {
-              console.error(e);
-            }
-          }
+    for (let i = startIndex; i <= endIndex; i++) {
+      try {
+        const segment = segments[i];
+        const beginTime = i > 0 ? segments[i - 1].time : this.audioManager.createSampleUnit(0);
+        const start = beginTime.sub(chunkStart);
+        const end = segment.time.sub(chunkStart);
+        const absXStart = this.audioTCalculator.samplestoAbsX(start, chunkDuration);
+        const absXEnd = this.audioTCalculator.samplestoAbsX(end, chunkDuration);
 
-          // draw time labels
-          if (this.settings.showTimePerLine) {
-            const foundText = this.layers.overlay.findOne('#timeStamps');
-            if (foundText !== undefined) {
-              foundText.remove();
-            }
-            const timeStampLabels = new Konva.Shape({
-              id: 'timeStamps',
-              width: this.innerWidth - 10,
-              height: this.size.height,
-              x: 5,
-              y: 5,
-              fontSize: 10,
-              fontFamily: 'Arial',
-              transformsEnabled: 'position',
-              sceneFunc: (context, shape) => {
-                this.timeLabelSceneFunction(y, numOfLines, context, shape);
+        const yStart =
+          (this.innerWidth < this.AudioPxWidth && this.settings.multiLine ? Math.max(0, Math.floor(absXStart / this.innerWidth)) : 0) * rowH;
+        const yEnd =
+          (this.innerWidth < this.AudioPxWidth && this.settings.multiLine ? Math.max(0, Math.ceil(absXEnd / this.innerWidth)) : 0) * rowH;
+        const height = yEnd - yStart === 0 ? this.settings.lineheight : yEnd - yStart;
+
+        if (this.isVisibleInView(0, yStart, this.innerWidth, height)) {
+          visibleIds.add(segment.id);
+          if (!this.segmentNodes.has(segment.id)) {
+            const createdShapes = this.createSegmentOnCanvas(
+              numOfLines,
+              {
+                index: i,
+                segment,
               },
-            });
-            this.layers.overlay.add(timeStampLabels);
+              { start: startIndex, end: endIndex },
+            );
+            if (createdShapes) {
+              this.segmentNodes.set(segment.id, createdShapes.overlayGroup);
+              newShapes.push(createdShapes.overlayGroup);
+            }
           }
-
-          this.drawAllBoundaries();
-
-          const segmentsGroup = new Konva.Group({
-            name: 'segments',
-          });
-          segmentsGroup.add(...newShapes);
-          root.add(segmentsGroup);
         }
+      } catch (e) {
+        console.error(e);
       }
     }
 
-    this.bringToFront('#timeStamps');
-    this.bringToFront('.line-selections');
-    this.layers?.overlay.batchDraw();
-    this.layers?.boundaries.batchDraw();
+    // Remove segments that are no longer visible
+    for (const [segId, node] of this.segmentNodes.entries()) {
+      if (!visibleIds.has(segId)) {
+        node.destroy();
+        this.segmentNodes.delete(segId);
+      }
+    }
+
+    if (newShapes.length > 0) {
+      this.segmentsRootGroup.add(...newShapes);
+    }
+  }
+
+  private updateBoundaryVisibility() {
+    if (!this.viewport || this.boundaryNodes.size === 0 || !this.settings.multiLine) {
+      return;
+    }
+    for (const [, line] of this.boundaryNodes.entries()) {
+      const pts = line.points();
+      const bx = pts[0] ?? 0;
+      const by = pts[1] ?? 0;
+      const visible = this.isVisibleInView(bx, by, this.settings.boundaries.width, this.settings.lineheight);
+      if (line.visible() !== visible) {
+        line.visible(visible);
+      }
+    }
   }
 
   drawAllBoundaries() {
-    // draw boundaries after all overlays were drawn
-
     if (
       this.audioManager !== undefined &&
       this.layers !== undefined &&
-      this.layers.overlay !== undefined &&
+      this.layers.boundaries !== undefined &&
       this.currentLevel &&
       this.innerWidth &&
       this.currentLevel.items.length > 0 &&
-      this.audioChunk !== undefined
+      this.audioChunk !== undefined &&
+      this.audioTCalculator !== undefined
     ) {
-      let y = 0;
+      if (!this.settings.boundaries.enabled) {
+        return;
+      }
+
       const { startIndex, endIndex } = getSegmentsOfRange(
         this.currentLevel.items as OctraAnnotationSegment[],
         this.audioChunk.time.start.clone(),
         this.audioChunk.time.end.clone(),
       );
       const segments = this.currentLevel.items as OctraAnnotationSegment[];
+      const rowH = this.rowHeight;
+      const durationSamples = this.audioManager.resource.info.duration.samples;
 
       const boundariesToDraw: {
         x: number;
@@ -1288,47 +1412,45 @@ export class AudioViewerService {
         id: number;
       }[] = [];
 
-      if (this.audioTCalculator !== undefined) {
-        for (let i = startIndex; i <= endIndex; i++) {
-          try {
-            const segment = segments[i];
-            const start = segment.time.sub(this.audioChunk.time.start.clone());
-            const absX = this.audioTCalculator.samplestoAbsX(start, this.audioChunk.time.duration);
-
-            y =
-              (this.innerWidth < this.AudioPxWidth ? Math.floor(absX / this.innerWidth) : 0) * (this.settings.lineheight + this.settings.margin.top);
-
-            // draw boundary
-            if (
-              segment.time.samples !== this.audioManager.resource.info.duration.samples &&
-              segment.time.samples <= this.audioManager.resource.info.duration.samples
-            ) {
-              let relX = 0;
-              if (this.settings.multiLine) {
-                relX = (absX % this.innerWidth) + this.settings.margin.left;
-              } else {
-                relX = absX + this.settings.margin.left;
-              }
-
+      for (let i = startIndex; i <= endIndex; i++) {
+        try {
+          const segment = segments[i];
+          if (segment.time.samples !== durationSamples && segment.time.samples <= durationSamples) {
+            const pos = this.computeBoundaryPosition(segment, rowH);
+            if (pos) {
               boundariesToDraw.push({
-                x: relX,
-                y,
+                x: pos.x,
+                y: pos.y,
                 num: i,
                 id: segment.id,
               });
             }
-          } catch (e) {
-            console.error(e);
           }
-        }
-
-        if (this.settings.boundaries.enabled) {
-          this.layers.boundaries.destroyChildren();
-          this.drawNewBoundaries(boundariesToDraw);
-          this.layers.boundaries.batchDraw();
+        } catch (e) {
+          console.error(e);
         }
       }
+
+      this.ngZone.runOutsideAngular(() => {
+        this.layers!.boundaries.destroyChildren();
+        this.boundaryNodes.clear();
+        this.boundaryRootContainer = undefined;
+        this.drawNewBoundaries(boundariesToDraw);
+        this.updateBoundaryVisibility();
+        this.layers!.boundaries.batchDraw();
+      });
     }
+  }
+
+  private computeBoundaryPosition(segment: OctraAnnotationSegment, rowH = this.rowHeight): { x: number; y: number } | undefined {
+    if (!this.audioChunk || !this.audioTCalculator || !this.innerWidth) {
+      return undefined;
+    }
+    const start = segment.time.sub(this.audioChunk.time.start);
+    const absX = this.audioTCalculator.samplestoAbsX(start, this.audioChunk.time.duration);
+    const y = (this.innerWidth < this.AudioPxWidth && this.settings.multiLine ? Math.floor(absX / this.innerWidth) : 0) * rowH;
+    const relX = this.settings.multiLine ? (absX % this.innerWidth) + this.settings.margin.left : absX + this.settings.margin.left;
+    return { x: relX, y };
   }
 
   private drawNewBoundaries(
@@ -1339,51 +1461,52 @@ export class AudioViewerService {
       id: number;
     }[],
   ) {
-    if (this.layers) {
-      let boundaryRoot: Group | Layer = this.layers.boundaries;
-      if (this.settings.cropping === 'circle') {
-        boundaryRoot = this.layers.boundaries.findOne(`#boundary-root`) as any;
+    if (!this.layers || !this.settings.boundaries.enabled) {
+      return;
+    }
 
-        if (boundaryRoot === undefined) {
-          boundaryRoot = this.createCropContainer('boundary-root');
-          this.layers.boundaries.add(boundaryRoot);
+    let boundaryRoot: Group | Layer = this.boundaryRootContainer ?? this.layers.boundaries;
+    if (this.settings.cropping === 'circle') {
+      if (!this.boundaryRootContainer || !this.boundaryRootContainer.getParent()) {
+        boundaryRoot = this.createCropContainer('boundary-root');
+        this.layers.boundaries.add(boundaryRoot);
+        this.boundaryRootContainer = boundaryRoot;
+      }
+    } else {
+      boundaryRoot = this.layers.boundaries;
+      this.boundaryRootContainer = boundaryRoot;
+    }
+
+    const h = this.settings.lineheight;
+    const strokeWidth = this.settings.boundaries.width;
+    const strokeColor = this.settings.boundaries.color;
+
+    for (const boundary of boundariesToDraw) {
+      const existing = this.boundaryNodes.get(boundary.id);
+      if (existing) {
+        existing.points([boundary.x, boundary.y, boundary.x, boundary.y + h]);
+        if (this.settings.multiLine) {
+          existing.visible(this.isVisibleInView(boundary.x, boundary.y, strokeWidth, h));
         }
+        continue;
       }
 
-      for (const boundary of boundariesToDraw) {
-        const h = this.settings.lineheight;
-
-        const foundBoundary = this.layers.boundaries.findOne(`#boundary_${boundary.id}`);
-        if (foundBoundary !== undefined) {
-          foundBoundary.remove();
-        }
-
-        const boundaryObj = new Konva.Line({
-          id: `boundary_${boundary.id}`,
-          strokeWidth: this.settings.boundaries.width,
-          stroke: this.settings.boundaries.color,
-          points: [boundary.x, boundary.y, boundary.x, boundary.y + h],
-          transformsEnabled: 'position',
-        });
-
-        boundaryObj.on('mousedown', () => {
-          if (!this.settings.boundaries.readonly) {
-            this.dragableBoundaryID = boundary.id;
-          }
-        });
-        boundaryObj.on('mouseenter', () => {
-          if (this.konvaContainer !== undefined) {
-            this.renderer?.setStyle(this.konvaContainer, 'cursor', 'move');
-          }
-        });
-        boundaryObj.on('mouseleave', () => {
-          if (this.konvaContainer !== undefined) {
-            this.renderer?.setStyle(this.konvaContainer, 'cursor', 'auto');
-          }
-        });
-
-        boundaryRoot.add(boundaryObj);
+      const boundaryObj = new Konva.Line({
+        id: `boundary_${boundary.id}`,
+        strokeWidth,
+        stroke: strokeColor,
+        points: [boundary.x, boundary.y, boundary.x, boundary.y + h],
+        transformsEnabled: 'position',
+        perfectDrawEnabled: false,
+        shadowForStrokeEnabled: false,
+      });
+      boundaryObj.setAttr('boundaryId', boundary.id);
+      if (this.settings.multiLine) {
+        boundaryObj.visible(this.isVisibleInView(boundary.x, boundary.y, strokeWidth, h));
       }
+
+      boundaryRoot.add(boundaryObj);
+      this.boundaryNodes.set(boundary.id, boundaryObj);
     }
   }
 
@@ -1411,139 +1534,149 @@ export class AudioViewerService {
       this.layers.overlay !== undefined &&
       this.currentLevel &&
       this.currentLevel.items.length > 0 &&
-      this.audioChunk !== undefined
+      this.audioChunk !== undefined &&
+      this.audioTCalculator !== undefined &&
+      segment !== undefined &&
+      segment?.time !== undefined
     ) {
-      if (this.audioTCalculator !== undefined) {
-        if (segment !== undefined && segment?.time !== undefined) {
-          const start = segment.time.sub(this.audioChunk.time.start.clone());
-          const absX = this.audioTCalculator.samplestoAbsX(start, this.audioChunk.time.duration);
-          let beginTime = this.audioManager.createSampleUnit(0);
-          const previousSegment: OctraAnnotationSegment | undefined =
-            index > segmentInterval.start ? (this.currentLevel.items[index - 1] as OctraAnnotationSegment) : undefined;
+      const start = segment.time.sub(this.audioChunk.time.start);
+      const absX = this.audioTCalculator.samplestoAbsX(start, this.audioChunk.time.duration);
+      let beginTime = this.audioManager.createSampleUnit(0);
+      const previousSegment: OctraAnnotationSegment | undefined =
+        index > segmentInterval.start ? (this.currentLevel.items[index - 1] as OctraAnnotationSegment) : undefined;
 
-          if (previousSegment && previousSegment.time !== undefined) {
-            beginTime = previousSegment.time;
-          }
-          const beginX = this.audioTCalculator.samplestoAbsX(beginTime);
-          const endX = this.audioTCalculator.samplestoAbsX(segment.time);
-          const lineNum1 = this.settings.multiLine ? Math.floor(beginX / this.innerWidth) : 0;
-          const lineNum2 = this.settings.multiLine ? Math.floor(endX / this.innerWidth) : 0;
+      if (previousSegment && previousSegment.time !== undefined) {
+        beginTime = previousSegment.time;
+      }
+      const beginX = this.audioTCalculator.samplestoAbsX(beginTime.sub(this.audioChunk.time.start), this.audioChunk.time.duration);
+      const endX = absX;
+      const lineNum1 = this.settings.multiLine && this.innerWidth < this.AudioPxWidth ? Math.max(0, Math.floor(beginX / this.innerWidth)) : 0;
+      const lineNum2 = this.settings.multiLine && this.innerWidth < this.AudioPxWidth ? Math.max(0, Math.floor(endX / this.innerWidth)) : 0;
 
-          const segmentEnd = segment.time.clone();
-          const audioChunkStart = this.audioChunk.time.start.clone();
-          const audioChunkEnd = this.audioChunk.time.end.clone();
-          let overlayGroup: Konva.Group | undefined = undefined;
+      const segmentEndSamples = segment.time.samples;
+      const audioChunkStartSamples = this.audioChunk.time.start.samples;
+      const audioChunkEndSamples = this.audioChunk.time.end.samples;
+      let overlayGroup: Konva.Group | undefined = undefined;
 
-          if (
-            // segment start is in chunk
-            (beginTime.samples >= audioChunkStart.samples && beginTime.samples <= audioChunkEnd.samples) ||
-            // segment end is in chunk
-            (segmentEnd.samples >= audioChunkStart.samples && segmentEnd.samples <= audioChunkEnd.samples) ||
-            // segment start and end are out of chunk
-            (beginTime.samples <= audioChunkStart.samples && segmentEnd.samples >= audioChunkEnd.samples)
-          ) {
-            let lastI: number | undefined = 0;
-            this.removeSegmentFromCanvas(segment.id); // TODO hier werden segmente entfernt
-            const segmentHeight = (lineNum2 - lineNum1 + 1) * (this.settings.lineheight + this.settings.margin.top);
+      if (
+        (beginTime.samples >= audioChunkStartSamples && beginTime.samples <= audioChunkEndSamples) ||
+        (segmentEndSamples >= audioChunkStartSamples && segmentEndSamples <= audioChunkEndSamples) ||
+        (beginTime.samples <= audioChunkStartSamples && segmentEndSamples >= audioChunkEndSamples)
+      ) {
+        let lastI: number | undefined = 0;
+        const existingNode = this.segmentNodes.get(segment.id);
+        if (existingNode) {
+          existingNode.destroy();
+          this.segmentNodes.delete(segment.id);
+        }
 
-            overlayGroup = new Konva.Group({
-              id: `segment_${segment.id}`,
-              name: 'segment',
+        const rowH = this.rowHeight;
+        const segmentHeight = (lineNum2 - lineNum1 + 1) * rowH;
+
+        overlayGroup = new Konva.Group({
+          id: `segment_${segment.id}`,
+          name: 'segment',
+          listening: false,
+        });
+
+        const overlaySegment = new Konva.Shape({
+          x: this.settings.margin.left,
+          y: lineNum1 * rowH,
+          fontFamily: 'Arial',
+          fontSize: 9,
+          width: this.innerWidth,
+          height: segmentHeight,
+          transformsEnabled: 'position',
+          perfectDrawEnabled: false,
+          shadowForStrokeEnabled: false,
+          listening: false,
+          sceneFunc: (context, shape) => {
+            this.sceneFuncOverlay(context, shape, segment, numOfLines, segmentInterval, {
+              start: lineNum1,
+              end: lineNum2,
             });
+          },
+        });
 
-            const overlaySegment = new Konva.Shape({
-              x: this.settings.margin.left,
-              y: lineNum1 * (this.settings.lineheight + this.settings.margin.top),
-              fontFamily: 'Arial',
-              fontSize: 9,
-              width: this.innerWidth,
-              height: segmentHeight,
-              transformsEnabled: 'position',
-              listening: false,
-              sceneFunc: (context, shape) => {
-                this.sceneFuncOverlay(context, shape, segment, numOfLines, segmentInterval, {
-                  start: lineNum1,
-                  end: lineNum2,
-                });
-              },
-            });
+        overlayGroup.add(overlaySegment);
 
-            overlayGroup.add(overlaySegment);
+        if (this.settings.showTranscripts) {
+          const textBackground = new Konva.Shape({
+            opacity: 0.75,
+            x: this.settings.margin.left,
+            y: 0,
+            width: this.innerWidth,
+            height: segmentHeight,
+            transformsEnabled: 'position',
+            perfectDrawEnabled: false,
+            shadowForStrokeEnabled: false,
+            listening: false,
+            sceneFunc: (context: Konva.Context, shape: Konva.Shape) => {
+              this.sceneFuncTranscripts(
+                context,
+                shape,
+                segmentInterval,
+                segment,
+                {
+                  from: lineNum1,
+                  to: lineNum2,
+                },
+                numOfLines,
+              );
+            },
+          });
 
-            if (this.settings.showTranscripts) {
-              const textBackground = new Konva.Shape({
-                opacity: 0.75,
-                x: this.settings.margin.left,
-                y: 0,
-                width: this.innerWidth,
-                listening: false,
-                height: segmentHeight,
-                transformsEnabled: 'position',
-                sceneFunc: (context: Konva.Context, shape: Konva.Shape) => {
-                  this.sceneFuncTranscripts(
+          overlayGroup.add(textBackground);
+          const segmentText = new Konva.Shape({
+            fill: 'black',
+            fontFamily: 'Arial',
+            fontSize: 11,
+            listening: false,
+            perfectDrawEnabled: false,
+            shadowForStrokeEnabled: false,
+            x: this.settings.margin.left,
+            y: 0,
+            transformsEnabled: 'position',
+            sceneFunc: (context) => {
+              if (this.currentLevel && this.currentLevel.items.length > 0 && this.audioManager) {
+                const segIndex = this.getSegmentIndexById(segment.id);
+                if (segIndex < 0) {
+                  return;
+                }
+                const prevSeg = segIndex > segmentInterval.start ? (this.currentLevel.items[segIndex - 1] as OctraAnnotationSegment) : undefined;
+                const seg = this.currentLevel.items[segIndex] as OctraAnnotationSegment;
+
+                if (seg?.type !== 'segment') {
+                  return;
+                }
+
+                const labelValue = seg.getFirstLabelWithoutName('Speaker')?.value;
+                if (labelValue !== undefined && labelValue !== '') {
+                  lastI = this.drawTextLabel(
                     context,
-                    shape,
-                    segmentInterval,
-                    segment,
-                    {
-                      from: lineNum1,
-                      to: lineNum2,
-                    },
+                    labelValue,
+                    lineNum1,
+                    lineNum2,
+                    seg.time,
+                    prevSeg ? prevSeg.time : this.audioManager.createSampleUnit(0),
+                    lastI,
                     numOfLines,
+                    seg,
+                    segIndex === this.currentLevel.items.length - 1,
                   );
-                },
-              });
-
-              overlayGroup.add(textBackground);
-              const segmentText = new Konva.Shape({
-                fill: 'black',
-                fontFamily: 'Arial',
-                fontSize: 11,
-                listening: false,
-                x: this.settings.margin.left,
-                y: 0,
-                transformsEnabled: 'position',
-                sceneFunc: (context, shape) => {
-                  if (this.currentLevel && this.currentLevel.items.length > 0 && this.audioManager) {
-                    const segIndex = this.currentLevel.items.findIndex((a) => a.id === segment.id);
-                    const prevSeg = segIndex > segmentInterval.start ? (this.currentLevel.items[segIndex - 1] as OctraAnnotationSegment) : undefined;
-                    const seg = this.currentLevel.items[segIndex] as OctraAnnotationSegment;
-                    const nextSeg = segIndex < segmentInterval.end ? (this.currentLevel.items[segIndex + 1] as OctraAnnotationSegment) : undefined;
-
-                    if (seg?.type !== 'segment') {
-                      return;
-                    }
-
-                    if (seg?.getFirstLabelWithoutName('Speaker')?.value !== undefined) {
-                      lastI = this.drawTextLabel(
-                        context,
-                        seg.getFirstLabelWithoutName('Speaker')!.value,
-                        this.innerWidth! < this.AudioPxWidth ? Math.floor(beginX / this.innerWidth!) : 0,
-                        this.innerWidth! < this.AudioPxWidth ? Math.floor(absX / this.innerWidth!) : 0,
-                        seg.time.clone(),
-                        prevSeg ? prevSeg.time.clone() : this.audioManager.createSampleUnit(0),
-                        lastI,
-                        numOfLines,
-                        seg,
-                        segIndex === this.currentLevel.items.length - 1,
-                      );
-                    }
-                  }
-                },
-              });
-              overlayGroup.add(segmentText);
-            }
-          }
-
-          if (overlayGroup) {
-            return {
-              overlayGroup,
-            };
-          }
+                }
+              }
+            },
+          });
+          overlayGroup.add(segmentText);
         }
       }
-    } else {
-      console.log('no segment created');
+
+      if (overlayGroup) {
+        return {
+          overlayGroup,
+        };
+      }
     }
 
     return undefined;
@@ -1564,7 +1697,10 @@ export class AudioViewerService {
     numOfLines: number,
   ) => {
     if (this.currentLevel?.items && this.audioManager && this.innerWidth) {
-      const segIndex = this.currentLevel.items.findIndex((a) => a.id === segment.id);
+      const segIndex = this.getSegmentIndexById(segment.id);
+      if (segIndex < 0) {
+        return;
+      }
       const prevSeg = segIndex > segmentInterval.start ? (this.currentLevel.items[segIndex - 1] as OctraAnnotationSegment) : undefined;
       const seg = this.currentLevel.items[segIndex] as OctraAnnotationSegment;
 
@@ -1572,7 +1708,7 @@ export class AudioViewerService {
         lineInterval,
         seg,
         segIndex === this.currentLevel.items.length - 1,
-        prevSeg ? prevSeg.time.clone() : this.audioManager.createSampleUnit(0),
+        prevSeg ? prevSeg.time : this.audioManager.createSampleUnit(0),
         numOfLines,
         context,
         shape,
@@ -1595,11 +1731,12 @@ export class AudioViewerService {
     },
   ) => {
     if (this.currentLevel?.items && this.audioManager && this.innerWidth) {
-      // TODO perhaps there is a problem with segInterval if indices changes
-      const segIndex = this.currentLevel.items.findIndex((a) => a.id === segment.id);
+      const segIndex = this.getSegmentIndexById(segment.id);
+      if (segIndex < 0) {
+        return;
+      }
       const seg = this.currentLevel.items[segIndex] as OctraAnnotationSegment;
       const prevSeg = segIndex > segmentInterval.start ? (this.currentLevel.items[segIndex - 1] as OctraAnnotationSegment) : undefined;
-
       const nextSeg = segIndex < segmentInterval.end ? (this.currentLevel.items[segIndex + 1] as OctraAnnotationSegment) : undefined;
 
       this.overlaySceneFunction(
@@ -1609,7 +1746,7 @@ export class AudioViewerService {
         },
         seg,
         nextSeg === undefined,
-        prevSeg ? prevSeg.time.clone() : this.audioManager.createSampleUnit(0),
+        prevSeg ? prevSeg.time : this.audioManager.createSampleUnit(0),
         numOfLines,
         context,
         shape,
@@ -1636,52 +1773,49 @@ export class AudioViewerService {
         this._mouseCursor = absXInTime.clone();
 
         if (!this.audioManager.isPlaying) {
-          // same line
-          // fix margin settings
           if ($event.type === 'mousedown') {
-            // no line defined or same line
             this.mouseClickPos = absXInTime.clone();
             this.audioChunk.startpos = this.mouseClickPos.clone();
             this.audioChunk.selection.start = absXInTime.clone();
             this.audioChunk.selection.end = absXInTime.clone();
             if (!this.shiftPressed) {
-              this._drawnSelection = this.audioChunk.selection.clone();
+              this.drawnSelection = this.audioChunk.selection.clone();
             }
 
             if (this._dragableBoundaryID > -1) {
               const currentLevel = this.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment>;
-              const index = this.annotation.currentLevel.items.findIndex((a) => a.id === this._dragableBoundaryID);
+              const index = this.getSegmentIndexById(this._dragableBoundaryID);
 
-              const segmentBefore = currentLevel!.getLeftSibling(index);
-              const segment = this.annotation.currentLevel.items[index] as OctraAnnotationSegment<ASRContext>;
-              const segmentAfter = currentLevel!.getRightSibling(index);
+              const segmentBefore = index > -1 ? currentLevel!.getLeftSibling(index) : undefined;
+              const segment = index > -1 ? (this.annotation.currentLevel.items[index] as OctraAnnotationSegment<ASRContext>) : undefined;
+              const segmentAfter = index > -1 ? currentLevel!.getRightSibling(index) : undefined;
 
               if (
                 segment?.context?.asr?.isBlockedBy === ASRQueueItemType.ASR ||
                 segmentBefore?.context?.asr?.isBlockedBy === ASRQueueItemType.ASR ||
                 segmentAfter?.context?.asr?.isBlockedBy === ASRQueueItemType.ASR
               ) {
-                // prevent dragging boundary of blocked segment
                 this._dragableBoundaryID = -1;
               }
             }
             this._mouseDown = true;
           } else if ($event.type === 'mouseup') {
             const wasDraggingBoundary = this._dragableBoundaryID > -1;
-            this.handleBoundaryDragging(absX, absXInTime, true);
+            const draggedId = this._dragableBoundaryID;
+            const affectedIDs = this.handleBoundaryDragging(absX, absXInTime, true);
 
             this.overboundary = false;
             this._mouseDown = false;
+            this._dragableBoundaryID = -1;
 
-            this._boundaryDragging.next({
+            this.emitInZone(this._boundaryDragging, {
               shiftPressed: this.shiftPressed,
-              id: this._dragableBoundaryID,
+              id: draggedId,
               status: 'stopped',
             });
-            this._dragableBoundaryID = -1;
+
             if (wasDraggingBoundary) {
-              this.updateAllSegments(true);
-              this.layers?.overlay.batchDraw();
+              this.refreshSegmentsAfterBoundaryDrag(affectedIDs);
             }
           }
 
@@ -1693,7 +1827,7 @@ export class AudioViewerService {
             if (this.audioChunk !== undefined && this.audioTCalculator !== undefined) {
               this.audioChunk.startpos = absXInTime.clone();
               this.audioChunk.selection.end = absXInTime.clone();
-              this._drawnSelection = this.audioChunk.selection.clone();
+              this.drawnSelection = this.audioChunk.selection.clone();
               this.PlayCursor?.changeSamples(absXInTime, this.audioTCalculator, this.audioChunk);
 
               this._mouseDown = false;
@@ -1711,10 +1845,48 @@ export class AudioViewerService {
     return undefined;
   }
 
-  handleBoundaryDragging(absX: number, absXInTime: SampleUnit, emit = false) {
+  /**
+   * Updates only the affected boundary lines and segment overlays during/after dragging
+   * instead of destroying and rebuilding every Konva shape on the stage.
+   */
+  private refreshSegmentsAfterBoundaryDrag(affectedIDs: number[]) {
+    if (affectedIDs.length === 0) {
+      return;
+    }
+
+    const currentLevel = this.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment> | undefined;
+    if (!currentLevel) {
+      return;
+    }
+
+    const segmentsToRedraw = new Set<number>();
+    for (const id of affectedIDs) {
+      segmentsToRedraw.add(id);
+      const idx = this.getSegmentIndexById(id);
+      if (idx > -1) {
+        const rightSibling = currentLevel.getRightSibling(idx);
+        if (rightSibling) {
+          segmentsToRedraw.add(rightSibling.id);
+        }
+      }
+    }
+
+    this.ngZone.runOutsideAngular(() => {
+      for (const id of segmentsToRedraw) {
+        this.removeSegmentFromCanvas(id);
+        this.addNewSegmentOnCanvas(id);
+      }
+      this.bringTimeStampsToFront();
+      this.layers?.overlay.batchDraw();
+      this.layers?.boundaries.batchDraw();
+    });
+  }
+
+  handleBoundaryDragging(absX: number, absXInTime: SampleUnit, emit = false): number[] {
     let annotation = this.tempAnnotation?.clone();
     const currentLevel = annotation?.currentLevel as OctraAnnotationSegmentLevel<OctraAnnotationSegment>;
     const limitPadding = 500;
+    const affectedIDs: number[] = [];
 
     const index = currentLevel?.items.findIndex((a) => a.id === this._dragableBoundaryID);
     if (
@@ -1730,12 +1902,10 @@ export class AudioViewerService {
       const draggedItem = currentLevel.items[index];
 
       if (this.settings.boundaries.enabled && !this.settings.boundaries.readonly && this._dragableBoundaryID > -1) {
-        // some boundary dragged
         const segment: OctraAnnotationSegment | undefined = draggedItem?.clone();
 
         if (segment) {
           if (!this.shiftPressed) {
-            // move only this boundary
             const previousSegment: OctraAnnotationSegment | undefined = currentLevel.getLeftSibling(index)!;
             const nextSegment: OctraAnnotationSegment | undefined = currentLevel.getRightSibling(index)!;
 
@@ -1751,9 +1921,10 @@ export class AudioViewerService {
 
             segment.time = newTime;
             annotation = annotation.changeCurrentItemById(segment.id, segment);
+            affectedIDs.push(segment.id);
 
             if (emit) {
-              this.currentLevelChange.emit({
+              this.emitInZone(this.currentLevelChange, {
                 type: 'change',
                 items: [
                   {
@@ -1761,10 +1932,9 @@ export class AudioViewerService {
                   },
                 ],
               });
-              this.annotationChange.emit(annotation);
+              this.emitInZone(this.annotationChange, annotation);
             }
           } else if (this.drawnSelection?.duration?.samples) {
-            // move all segments with difference to left or right
             this.drawnSelection.checkSelection();
             const selStart = this.drawnSelection.start.samples;
             const selEnd = this.drawnSelection.end.samples;
@@ -1777,7 +1947,6 @@ export class AudioViewerService {
               const changedItems: OctraAnnotationSegment[] = [];
 
               if (diff > 0 && index < items.length - 1) {
-                // shift to right: collect all movable boundaries from dragged segment up to selection end
                 const movableItems: OctraAnnotationSegment[] = [];
                 let lastMovableIndex = -1;
                 for (let i = index; i < items.length - 1; i++) {
@@ -1803,11 +1972,11 @@ export class AudioViewerService {
                       newItem.time = itemToMove.time.add(diffUnit);
                       annotation = annotation.changeCurrentItemById(itemToMove.id, newItem);
                       changedItems.push(newItem);
+                      affectedIDs.push(newItem.id);
                     }
                   }
                 }
               } else if (diff < 0 && index < items.length - 1) {
-                // shift to left: collect all movable boundaries from selection start up to dragged segment
                 const movableItems: OctraAnnotationSegment[] = [];
                 let firstMovableIndex = -1;
                 for (let i = index; i >= 0; i--) {
@@ -1833,35 +2002,36 @@ export class AudioViewerService {
                       newItem.time = itemToMove.time.add(diffUnit);
                       annotation = annotation.changeCurrentItemById(itemToMove.id, newItem);
                       changedItems.push(newItem);
+                      affectedIDs.push(newItem.id);
                     }
                   }
                 }
               }
 
               if (changedItems.length > 0 && emit) {
-                this.currentLevelChange.emit({
+                this.emitInZone(this.currentLevelChange, {
                   type: 'change',
                   items: changedItems.map((a) => ({ instance: a })),
                 });
-                this.annotationChange.emit(annotation);
+                this.emitInZone(this.annotationChange, annotation);
               }
             }
           }
         }
         this.annotation = annotation;
       } else {
-        // set selection
         this.audioChunk.selection.end = absXInTime.clone();
         this.audioChunk.selection.checkSelection();
-        this._drawnSelection = this.audioChunk.selection.clone();
-
+        this.drawnSelection = this.audioChunk.selection.clone();
         this.PlayCursor.changeSamples(this.audioChunk.absolutePlayposition.clone(), this.audioTCalculator, this.audioChunk);
       }
     }
+
+    return affectedIDs;
   }
 
   onKeyUp = (event: KeyboardEvent) => {
-    this.shiftPressed = false;
+    this.shiftPressed = event.shiftKey;
     this.shortcutsManager.checkKeyEvent(event, Date.now());
   };
 
@@ -1869,16 +2039,33 @@ export class AudioViewerService {
    * destroy this audioviewer object
    */
   public destroy() {
+    this.playheadController.destroy();
+    this.detachWindowDragListeners();
     this.subscrManager.destroy();
-    this.stage?.destroy();
 
-    this.konvaContainer?.removeEventListener('keydown', this.onKeyDown);
-    this.konvaContainer?.removeEventListener('keyup', this.onKeyUp);
-    this.konvaContainer?.removeEventListener('mouseleave', this.onMouseLeave);
-    this.konvaContainer?.removeEventListener('mouseenter', this.onMouseEnter);
-    this.konvaContainer?.removeEventListener('mousemove', this.onMouseMove);
-    this.konvaContainer?.removeEventListener('mousedown', this.mouseChange);
-    this.konvaContainer?.removeEventListener('mouseup', this.mouseChange);
+    if (this.konvaContainer) {
+      this.konvaContainer.removeEventListener('keydown', this.onKeyDown);
+      this.konvaContainer.removeEventListener('keyup', this.onKeyUp);
+      this.konvaContainer.removeEventListener('mouseleave', this.onMouseLeave);
+      this.konvaContainer.removeEventListener('mouseenter', this.onMouseEnter);
+      this.konvaContainer.removeEventListener('mousemove', this.onMouseMove);
+      this.konvaContainer.removeEventListener('mousedown', this.mouseChange);
+      this.konvaContainer.removeEventListener('mouseup', this.mouseChange);
+    }
+
+    this.lineNodes = [];
+    this.selectionRectNodes = [];
+    this.segmentNodes.clear();
+    this.boundaryNodes.clear();
+    this.segmentIndexById.clear();
+    this.segmentsRootGroup = undefined;
+    this.overlayRootContainer = undefined;
+    this.boundaryRootContainer = undefined;
+    this.timeStampShape = undefined;
+
+    this.stage?.destroy();
+    this.stage = undefined;
+    this.layers = undefined;
 
     this.shortcutsManager.destroy();
   }
@@ -1925,72 +2112,45 @@ export class AudioViewerService {
     this.PlayCursor = new PlayCursor(0, new SampleUnit(0, this.audioChunk.sampleRate), this._innerWidth);
     this._drawnSelection = this.audioChunk.selection.clone();
     this._drawnSelection.end = this._drawnSelection.start.clone();
+    this.lastDrawnSelectionKey = '';
 
     return this.afterChannelInitialized();
   };
 
   public async refreshComputedData(): Promise<void> {
-    if (this.audioManager !== undefined && this.audioChunk !== undefined) {
-      this._minmaxarray = await this.computeWholeDisplayData(this.AudioPxWidth / 2, this._settings.lineheight, this.audioManager.channel!, {
-        start: Math.ceil(this.audioChunk.time.start.samples / this.audioManager.channelDataFactor),
-        end: Math.min(this.audioManager.channel!.length, Math.ceil(this.audioChunk.time.end.samples / this.audioManager.channelDataFactor)),
+    if (this.audioManager !== undefined && this.audioChunk !== undefined && this.audioManager.channel) {
+      const start = Math.ceil(this.audioChunk.time.start.samples / this.audioManager.channelDataFactor);
+      const end = Math.min(this.audioManager.channel.length, Math.ceil(this.audioChunk.time.end.samples / this.audioManager.channelDataFactor));
+      const cacheKey = `${this.AudioPxWidth}:${this._settings.lineheight}:${start}:${end}:${this._settings.roundValues}:${this.audioManager.channel.length}`;
+
+      if (this.lastWaveformCacheKey === cacheKey && this._minmaxarray.length > 0) {
+        return;
+      }
+
+      this._minmaxarray = await this.computeWholeDisplayData(this.AudioPxWidth / 2, this._settings.lineheight, this.audioManager.channel, {
+        start,
+        end,
       });
+      this.lastWaveformCacheKey = cacheKey;
     } else {
       throw new Error('audioManager or audioChunk is undefined');
     }
   }
 
-  private isVisibleInView(x: number, y: number, width: number, height: number) {
-    if (this.viewport) {
-      const view = this.viewport;
-      const { topLeft, topRight, bottomLeft, bottomRight } = {
-        topLeft: {
-          x,
-          y,
-        },
-        topRight: {
-          x: x + width,
-          y,
-        },
-        bottomLeft: {
-          x,
-          y: y + height,
-        },
-        bottomRight: {
-          x: x + width,
-          y: y + height,
-        },
-      };
-
-      return Konva.Util.haveIntersection(
-        {
-          x,
-          y,
-          width,
-          height,
-        },
-        {
-          x: view.x,
-          y: view.y,
-          height: view.height,
-          width: view.width,
-        },
-      );
-    }
-    return false;
+  private isVisibleInView(x: number, y: number, width: number, height: number): boolean {
+    return AudioViewerLayout.isVisibleInViewport(x, y, width, height, this.viewport);
   }
 
   private onKeyDown = (event: KeyboardEvent) => {
     const shortcutInfo = this.shortcutsManager.checkKeyEvent(event, Date.now());
 
-    this.shiftPressed = event.keyCode === 16 || event.code?.includes('Shift') || event.key?.includes('Shift');
+    this.shiftPressed = event.shiftKey || event.key === 'Shift' || event.code?.includes('Shift');
 
     if (shortcutInfo !== undefined) {
       const comboKey = shortcutInfo.shortcut;
 
       if (this.settings.shortcutsEnabled) {
         if (this._focused && this.isDisabledKey(comboKey)) {
-          // key pressed is disabled by config
           event.preventDefault();
         } else {
           const shortcutName = shortcutInfo.shortcutName;
@@ -2000,7 +2160,7 @@ export class AudioViewerService {
             switch (shortcutName) {
               case 'undo':
                 if (this.settings.boundaries.enabled && this._focused && !this.settings.boundaries.readonly) {
-                  this.shortcut.emit({
+                  this.emitInZone(this.shortcut, {
                     shortcut: comboKey,
                     shortcutName,
                     type: 'application',
@@ -2011,7 +2171,7 @@ export class AudioViewerService {
                 break;
               case 'redo':
                 if (this.settings.boundaries.enabled && this._focused && !this.settings.boundaries.readonly) {
-                  this.shortcut.emit({
+                  this.emitInZone(this.shortcut, {
                     shortcut: comboKey,
                     shortcutName,
                     type: 'application',
@@ -2031,12 +2191,12 @@ export class AudioViewerService {
                   const result = this.addOrRemoveSegment();
                   if (result !== undefined && result.msg !== undefined) {
                     if (result.msg.text && result.msg.text !== '') {
-                      this.alert.emit({
+                      this.emitInZone(this.alert, {
                         type: result.msg.type,
                         message: result.msg.text,
                       });
                     } else if (result.type !== undefined) {
-                      this.shortcut.emit({
+                      this.emitInZone(this.shortcut, {
                         shortcut: comboKey,
                         shortcutName,
                         value: result.type,
@@ -2060,7 +2220,7 @@ export class AudioViewerService {
                       if (segmentI > -1 && segment.context?.asr?.isBlockedBy === undefined && this.silencePlaceholder !== undefined) {
                         if (segment.getFirstLabelWithoutName('Speaker')?.value !== this.silencePlaceholder) {
                           segment.changeFirstLabelWithoutName('Speaker', this.silencePlaceholder);
-                          this.shortcut.emit({
+                          this.emitInZone(this.shortcut, {
                             shortcut: comboKey,
                             shortcutName,
                             value: 'set_break',
@@ -2070,7 +2230,7 @@ export class AudioViewerService {
                           });
                         } else {
                           segment.changeFirstLabelWithoutName('Speaker', '');
-                          this.shortcut.emit({
+                          this.emitInZone(this.shortcut, {
                             shortcut: comboKey,
                             shortcutName,
                             value: 'remove_break',
@@ -2107,7 +2267,6 @@ export class AudioViewerService {
 
                         const startTime = getStartTimeBySegmentID(currentLevel.items as OctraAnnotationSegment<ASRContext>[], segment.id);
 
-                        // make shure, that segments boundaries are visible
                         if (
                           segment?.time !== undefined &&
                           (startTime as any).samples >= this.audioChunk.time.start.samples &&
@@ -2117,7 +2276,7 @@ export class AudioViewerService {
                           const absX = this.audioTCalculator.samplestoAbsX(segment.time);
                           this.audioChunk.selection = boundarySelect.clone();
                           this.drawnSelection = boundarySelect.clone();
-                          this.selchange.emit(this.audioChunk.selection);
+                          this.emitInZone(this.selchange, this.audioChunk.selection);
                           this.drawWholeSelection();
 
                           const begin = (
@@ -2128,17 +2287,16 @@ export class AudioViewerService {
 
                           if (begin?.time !== undefined && this.innerWidth !== undefined) {
                             const beginX = this.audioTCalculator.samplestoAbsX(begin.time);
+                            const rowH = this.rowHeight;
 
                             const posY1 =
                               this.innerWidth < this.AudioPxWidth
-                                ? Math.floor(beginX / this.innerWidth + 1) * (this.settings.lineheight + this.settings.margin.bottom) -
-                                  this.settings.margin.bottom
+                                ? Math.floor(beginX / this.innerWidth + 1) * rowH - this.settings.margin.bottom
                                 : 0;
 
                             const posY2 =
                               this.innerWidth < this.AudioPxWidth
-                                ? Math.floor(absX / this.innerWidth + 1) * (this.settings.lineheight + this.settings.margin.bottom) -
-                                  this.settings.margin.bottom
+                                ? Math.floor(absX / this.innerWidth + 1) * rowH - this.settings.margin.bottom
                                 : 0;
 
                             if (
@@ -2147,9 +2305,9 @@ export class AudioViewerService {
                             ) {
                               this.audioChunk.absolutePlayposition = this.audioChunk.selection.start.clone();
                               this.changePlayCursorSamples(this.audioChunk.selection.start);
-                              this.updatePlayCursor();
+                              this.playheadController.syncImmediate(true);
 
-                              this.shortcut.emit({
+                              this.emitInZone(this.shortcut, {
                                 shortcut: comboKey,
                                 shortcutName,
                                 value: shortcutName,
@@ -2161,7 +2319,6 @@ export class AudioViewerService {
 
                               this.audioChunk.stopPlayback().then(() => {
                                 if (this.audioChunk !== undefined) {
-                                  // after stopping start audio playback
                                   this.audioChunk.selection = boundarySelect.clone();
                                   this.playSelection(this.afterAudioEnded);
                                 }
@@ -2169,7 +2326,7 @@ export class AudioViewerService {
                             }
 
                             if (!this.settings.multiLine) {
-                              this.segmententer.emit({
+                              this.emitInZone(this.segmententer, {
                                 itemID: segment.id,
                                 levelID: this.currentLevel.id,
                                 index: segmentI,
@@ -2177,7 +2334,7 @@ export class AudioViewerService {
                               });
                             }
                           } else {
-                            this.alert.emit({
+                            this.emitInZone(this.alert, {
                               type: 'error',
                               message: 'segment invisible',
                             });
@@ -2203,7 +2360,7 @@ export class AudioViewerService {
                   const removedIDs: number[] = [];
 
                   if (this.currentLevel.items.length > 0) {
-                    this.shortcut.emit({
+                    this.emitInZone(this.shortcut, {
                       shortcut: comboKey,
                       shortcutName,
                       value: shortcutName,
@@ -2240,11 +2397,12 @@ export class AudioViewerService {
                   if (start !== undefined && end !== undefined && this.drawnSelection !== undefined) {
                     this.drawnSelection.start = this.audioManager.createSampleUnit(0);
                     this.drawnSelection.end = this.drawnSelection.start.clone();
+                    this.lastDrawnSelectionKey = '';
                   }
 
-                  if (removedIDs && removedIDs.length > 0) {
-                    this.annotationChange.emit(this.annotation);
-                    this.currentLevelChange.emit({
+                  if (removedIDs.length > 0) {
+                    this.emitInZone(this.annotationChange, this.annotation!);
+                    this.emitInZone(this.currentLevelChange, {
                       type: 'remove',
                       items: removedIDs.map((a) => ({
                         id: a,
@@ -2268,7 +2426,7 @@ export class AudioViewerService {
                   this.mouseCursor !== undefined
                 ) {
                   event.preventDefault();
-                  this.shortcut.emit({
+                  this.emitInZone(this.shortcut, {
                     shortcut: comboKey,
                     shortcutName,
                     value: shortcutName,
@@ -2284,9 +2442,8 @@ export class AudioViewerService {
                       if (this.currentLevel) {
                         this._focused = false;
                         this.drawWholeSelection();
-                        this.stage?.draw();
 
-                        this.segmententer.emit({
+                        this.emitInZone(this.segmententer, {
                           itemID: segment.id,
                           levelID: this.currentLevel.id,
                           index: segInde,
@@ -2295,7 +2452,7 @@ export class AudioViewerService {
                       }
                     })
                     .catch(() => {
-                      this.alert.emit({
+                      this.emitInZone(this.alert, {
                         type: 'error',
                         message: 'segment invisible',
                       });
@@ -2304,8 +2461,7 @@ export class AudioViewerService {
                 break;
               case 'cursor_left':
                 if (this._focused && this.audioManager !== undefined && this.mouseCursor !== undefined) {
-                  // move cursor to left
-                  this.shortcut.emit({
+                  this.emitInZone(this.shortcut, {
                     shortcut: comboKey,
                     shortcutName,
                     value: shortcutName,
@@ -2315,7 +2471,7 @@ export class AudioViewerService {
                   });
                   this.moveCursor('left', this.settings.stepWidthRatio * this.audioManager.sampleRate);
                   this.changeMouseCursorSamples(this.mouseCursor);
-                  this.mousecursorchange.emit({
+                  this.emitInZone(this.mousecursorchange, {
                     event: undefined,
                     time: this.mouseCursor,
                   });
@@ -2323,8 +2479,7 @@ export class AudioViewerService {
                 break;
               case 'cursor_right':
                 if (this._focused && this.audioManager !== undefined && this.mouseCursor !== undefined) {
-                  // move cursor to right
-                  this.shortcut.emit({
+                  this.emitInZone(this.shortcut, {
                     shortcut: comboKey,
                     shortcutName,
                     value: shortcutName,
@@ -2335,7 +2490,7 @@ export class AudioViewerService {
 
                   this.moveCursor('right', this.settings.stepWidthRatio * this.audioManager.sampleRate);
                   this.changeMouseCursorSamples(this.mouseCursor);
-                  this.mousecursorchange.emit({
+                  this.emitInZone(this.mousecursorchange, {
                     event: undefined,
                     time: this.mouseCursor,
                   });
@@ -2343,8 +2498,7 @@ export class AudioViewerService {
                 break;
               case 'playonhover':
                 if (this._focused && !this.settings.boundaries.readonly && this.mouseCursor !== undefined) {
-                  // move cursor to right
-                  this.shortcut.emit({
+                  this.emitInZone(this.shortcut, {
                     shortcut: comboKey,
                     shortcutName,
                     value: shortcutName,
@@ -2368,25 +2522,14 @@ export class AudioViewerService {
                   const segment = this.currentLevel.items[segmentI] as OctraAnnotationSegment<ASRContext>;
 
                   if (segmentI > -1) {
-                    if (segment?.context?.asr?.isBlockedBy === undefined) {
-                      this.shortcut.emit({
-                        shortcut: comboKey,
-                        shortcutName,
-                        value: 'do_asr',
-                        type: 'segment',
-                        timePosition: this.mouseCursor.clone(),
-                        timestamp: shortcutInfo.timestamp,
-                      });
-                    } else {
-                      this.shortcut.emit({
-                        shortcut: comboKey,
-                        shortcutName,
-                        value: 'cancel_asr',
-                        type: 'segment',
-                        timePosition: this.mouseCursor.clone(),
-                        timestamp: shortcutInfo.timestamp,
-                      });
-                    }
+                    this.emitInZone(this.shortcut, {
+                      shortcut: comboKey,
+                      shortcutName,
+                      value: segment?.context?.asr?.isBlockedBy === undefined ? 'do_asr' : 'cancel_asr',
+                      type: 'segment',
+                      timePosition: this.mouseCursor.clone(),
+                      timestamp: shortcutInfo.timestamp,
+                    });
                   }
                 }
                 break;
@@ -2402,25 +2545,14 @@ export class AudioViewerService {
                   const segment = this.currentLevel.items[segmentI] as OctraAnnotationSegment<ASRContext>;
 
                   if (segmentI > -1) {
-                    if (segment?.context?.asr?.isBlockedBy === undefined) {
-                      this.shortcut.emit({
-                        shortcut: comboKey,
-                        shortcutName,
-                        value: 'do_asr_maus',
-                        type: 'segment',
-                        timePosition: this.mouseCursor.clone(),
-                        timestamp: shortcutInfo.timestamp,
-                      });
-                    } else {
-                      this.shortcut.emit({
-                        shortcut: comboKey,
-                        shortcutName,
-                        value: 'cancel_asr_maus',
-                        type: 'segment',
-                        timePosition: this.mouseCursor.clone(),
-                        timestamp: shortcutInfo.timestamp,
-                      });
-                    }
+                    this.emitInZone(this.shortcut, {
+                      shortcut: comboKey,
+                      shortcutName,
+                      value: segment?.context?.asr?.isBlockedBy === undefined ? 'do_asr_maus' : 'cancel_asr_maus',
+                      type: 'segment',
+                      timePosition: this.mouseCursor.clone(),
+                      timestamp: shortcutInfo.timestamp,
+                    });
                   }
                 }
                 break;
@@ -2437,25 +2569,14 @@ export class AudioViewerService {
                   const segment = this.currentLevel.items[segmentI] as OctraAnnotationSegment<ASRContext>;
 
                   if (segmentI > -1) {
-                    if (segment?.context?.asr?.isBlockedBy === undefined) {
-                      this.shortcut.emit({
-                        shortcut: comboKey,
-                        shortcutName,
-                        value: 'do_maus',
-                        type: 'segment',
-                        timePosition: this.mouseCursor.clone(),
-                        timestamp: shortcutInfo.timestamp,
-                      });
-                    } else {
-                      this.shortcut.emit({
-                        shortcut: comboKey,
-                        shortcutName,
-                        value: 'cancel_maus',
-                        type: 'segment',
-                        timePosition: this.mouseCursor.clone(),
-                        timestamp: shortcutInfo.timestamp,
-                      });
-                    }
+                    this.emitInZone(this.shortcut, {
+                      shortcut: comboKey,
+                      shortcutName,
+                      value: segment?.context?.asr?.isBlockedBy === undefined ? 'do_maus' : 'cancel_maus',
+                      type: 'segment',
+                      timePosition: this.mouseCursor.clone(),
+                      timestamp: shortcutInfo.timestamp,
+                    });
                   }
                 }
                 break;
@@ -2499,10 +2620,8 @@ export class AudioViewerService {
         throw new Error("Segment is not of type 'segment'");
       }
       const items = this.currentLevel.items as OctraAnnotationSegment[];
-
       const startTime = getStartTimeBySegmentID(items, segment.id);
 
-      // make shure, that segments boundaries are visible
       if (
         segment?.time?.samples !== undefined &&
         this.audioTCalculator !== undefined &&
@@ -2511,25 +2630,13 @@ export class AudioViewerService {
         this.innerWidth !== undefined
       ) {
         const absX = this.audioTCalculator.samplestoAbsX(segment.time);
-        let begin: OctraAnnotationSegment;
-
-        if (segIndex > 0) {
-          begin = items[segIndex - 1];
-        } else {
-          begin = new OctraAnnotationSegment(this.getNextItemID(), this.audioManager.createSampleUnit(0), []);
-        }
+        const begin =
+          segIndex > 0 ? items[segIndex - 1] : new OctraAnnotationSegment(this.getNextItemID(), this.audioManager.createSampleUnit(0), []);
 
         const beginX = this.audioTCalculator.samplestoAbsX(begin.time);
-        const posY1 =
-          this.innerWidth < this.AudioPxWidth
-            ? Math.floor(beginX / this.innerWidth) * (this.settings.lineheight + this.settings.margin.bottom) - this.settings.margin.bottom
-            : 0;
-
-        let posY2 = 0;
-
-        if (this.innerWidth < this.AudioPxWidth) {
-          posY2 = Math.floor(absX / this.innerWidth) * (this.settings.lineheight + this.settings.margin.bottom) - this.settings.margin.bottom;
-        }
+        const rowH = this.rowHeight;
+        const posY1 = this.innerWidth < this.AudioPxWidth ? Math.floor(beginX / this.innerWidth) * rowH - this.settings.margin.bottom : 0;
+        const posY2 = this.innerWidth < this.AudioPxWidth ? Math.floor(absX / this.innerWidth) * rowH - this.settings.margin.bottom : 0;
 
         const boundarySelect = this.getSegmentSelection(segment.time.samples - 1);
         if (boundarySelect) {
@@ -2538,7 +2645,7 @@ export class AudioViewerService {
           this.settings.selection.color = 'gray';
           this.audioChunk.absolutePlayposition = this.audioChunk.selection.start.clone();
           this.changePlayCursorSamples(this.audioChunk.selection.start);
-          this.updatePlayCursor();
+          this.playheadController.syncImmediate(true);
 
           if (this.audioManager.isPlaying) {
             this.audioManager.stopPlayback().catch((error: any) => {
@@ -2557,17 +2664,8 @@ export class AudioViewerService {
     }
   }
 
-  /**
-   * checks if the comboKey is part of the list of disabled keys
-   */
   private isDisabledKey(comboKey: string): boolean {
-    for (const disabledKey of this.settings.disabledKeys) {
-      if (disabledKey === comboKey) {
-        return true;
-      }
-    }
-
-    return false;
+    return this.settings.disabledKeys.includes(comboKey);
   }
 
   /**
@@ -2576,74 +2674,78 @@ export class AudioViewerService {
   public changePlayCursorSamples = (newValue: SampleUnit, chunk?: AudioChunk) => {
     if (this.PlayCursor !== undefined && this.audioTCalculator !== undefined) {
       this.PlayCursor.changeSamples(newValue, this.audioTCalculator, chunk);
-      this.playcursorchange.emit(this.PlayCursor);
+      this.emitInZone(this.playcursorchange, this.PlayCursor);
     }
   };
 
   /**
-   * computeDisplayData() generates an array of min-max pairs representing the
-   * audio signal. The values of the array are float in the range -1 .. 1.
+   * computeDisplayData() generates a Float32Array of min-max pairs representing the
+   * audio signal scaled to the line height.
    */
-  async computeWholeDisplayData(width: number, height: number, cha: Float32Array, _interval: { start: number; end: number }): Promise<number[]> {
-    return new Promise<number[]>((resolve, reject) => {
-      const promises = [];
+  async computeWholeDisplayData(
+    width: number,
+    height: number,
+    cha: Float32Array,
+    _interval: { start: number; end: number },
+  ): Promise<Float32Array> {
+    const workerCount = Math.max(1, this.multiThreadingService.workers.length);
+    const totalSamples = Math.max(0, _interval.end - _interval.start);
+    const numberOfPieces = totalSamples < 4096 ? 1 : Math.min(workerCount, Math.max(1, Math.floor(width)));
 
-      const numberOfPieces = 8;
+    const xZoom = totalSamples / width;
+    let piece = Math.floor(width / numberOfPieces);
+    const samplePiece = Math.floor(totalSamples / numberOfPieces);
+    const promises: Promise<Float32Array>[] = [];
 
-      const xZoom = (_interval.end - _interval.start) / width;
-
-      let piece = Math.floor(width / numberOfPieces);
-      const samplePiece = Math.floor((_interval.end - _interval.start) / numberOfPieces);
-
-      for (let i = 1; i <= numberOfPieces; i++) {
-        const start = _interval.start + (i - 1) * samplePiece;
-        let end = start + samplePiece;
-        if (i === numberOfPieces) {
-          // make sure to fit whole width
-          piece = Math.round(width - piece * (numberOfPieces - 1));
-          end = Math.ceil(_interval.end);
-        }
-        const tsJob = new TsWorkerJob<
-          [
-            width: number,
-            height: number,
-            channel: Float32Array,
-            interval: {
-              start: number;
-              end: number;
-            },
-            roundValues: boolean,
-            xZoom: number,
-          ],
-          number[]
-        >(this.computeDisplayData, [
-          piece,
-          height,
-          cha.slice(start, end),
-          {
-            start,
-            end,
-          },
-          this._settings.roundValues,
-          xZoom,
-        ]);
-
-        promises.push(this.multiThreadingService.run<number[]>(tsJob));
+    for (let i = 1; i <= numberOfPieces; i++) {
+      const start = _interval.start + (i - 1) * samplePiece;
+      let end = start + samplePiece;
+      if (i === numberOfPieces) {
+        piece = Math.round(width - piece * (numberOfPieces - 1));
+        end = Math.ceil(_interval.end);
       }
+      const tsJob = new TsWorkerJob<
+        [
+          width: number,
+          height: number,
+          channel: Float32Array,
+          interval: {
+            start: number;
+            end: number;
+          },
+          roundValues: boolean,
+          xZoom: number,
+        ],
+        Float32Array
+      >(this.computeDisplayData, [
+        piece,
+        height,
+        cha.slice(start, end),
+        {
+          start,
+          end,
+        },
+        this._settings.roundValues,
+        xZoom,
+      ]);
 
-      Promise.all(promises)
-        .then((values: number[][]) => {
-          let result: any[] | PromiseLike<number[]> = [];
-          for (const value of values) {
-            result = result.concat(value);
-          }
+      promises.push(this.multiThreadingService.run<Float32Array>(tsJob));
+    }
 
-          resolve(result);
-        })
-        .catch((error) => {
-          reject(error);
-        });
-    });
+    const parts = await Promise.all(promises);
+    let totalLen = 0;
+    for (let i = 0; i < parts.length; i++) {
+      totalLen += parts[i].length;
+    }
+
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (let i = 0; i < parts.length; i++) {
+      merged.set(parts[i], offset);
+      offset += parts[i].length;
+    }
+
+    return merged;
   }
 
   /**
@@ -2653,23 +2755,11 @@ export class AudioViewerService {
     x: number;
     y: number;
   } {
-    if (this._innerWidth !== undefined && this._innerWidth > 0) {
-      const lineNum = Math.floor(absX / this._innerWidth);
-      let x = this.settings.margin.left - this.settings.playcursor.width / 2 + absX - lineNum * this._innerWidth;
-      x = isNaN(x) ? 0 : x;
-      let y = lineNum * (this._settings.lineheight + this.settings.margin.top);
-      y = isNaN(y) ? 0 : y;
-
-      return { x, y };
-    }
-    return {
-      x: 0,
-      y: 0,
-    };
+    return AudioViewerLayout.getPlayCursorPositionByAbsX(absX, this._innerWidth, this._settings);
   }
 
   /**
-   * get selection of an sample relative to its position and width
+   * get selection of a sample relative to its position and width
    */
   public getRelativeSelectionByLine(
     lineNum: number,
@@ -2678,47 +2768,15 @@ export class AudioViewerService {
     endSamples: SampleUnit,
     innerWidth: number,
   ): { start: number; end: number } {
-    if (this.audioTCalculator !== undefined && this.audioChunk !== undefined) {
-      const absX = lineNum * innerWidth;
-      const absEnd = absX + lineWidth;
-      const selAbsStart = this.audioTCalculator.samplestoAbsX(startSamples.sub(this.audioChunk.time.start));
-      const selAbsEnd = this.audioTCalculator.samplestoAbsX(endSamples.sub(this.audioChunk.time.start));
-
-      const result = {
-        start: selAbsStart,
-        end: selAbsEnd,
-      };
-
-      if (selAbsEnd > -1 && selAbsEnd >= absX) {
-        if (selAbsStart > -1) {
-          // check start selection
-          if (selAbsStart >= absX) {
-            result.start = selAbsStart - absX;
-          } else {
-            result.start = 0;
-          }
-        } else {
-          result.start = 0;
-        }
-
-        if (selAbsStart <= absEnd) {
-          // check end selection
-          if (selAbsEnd > absEnd) {
-            result.end = innerWidth;
-          } else if (selAbsEnd <= absEnd) {
-            result.end = selAbsEnd - lineNum * innerWidth;
-          }
-          if (result.start > result.end) {
-            const tmp = result.start;
-            result.start = result.end;
-            result.end = tmp;
-          }
-          return result;
-        }
-      }
-    }
-
-    return { start: -3, end: -1 };
+    return AudioViewerLayout.getRelativeSelectionByLine(
+      lineNum,
+      lineWidth,
+      startSamples,
+      endSamples,
+      innerWidth,
+      this.audioTCalculator,
+      this.audioChunk,
+    );
   }
 
   /**
@@ -2737,21 +2795,20 @@ export class AudioViewerService {
         this._mouseCursor = absXTime.clone();
 
         if (this.mouseDown && this._dragableBoundaryID < 0) {
-          // mouse down, nothing dragged
           if (!this.shiftPressed) {
             this.audioChunk.selection.end = absXTime.clone();
-            this._drawnSelection = this.audioChunk.selection.clone();
+            this.drawnSelection = this.audioChunk.selection.clone();
+            this.drawWholeSelection();
           }
         } else if (this.settings.boundaries.enabled && this.mouseDown && this._dragableBoundaryID > -1) {
-          this.handleBoundaryDragging(absX, absXTime, false);
+          const affectedIDs = this.handleBoundaryDragging(absX, absXTime, false);
 
-          this._boundaryDragging.next({
+          this.emitInZone(this._boundaryDragging, {
             shiftPressed: this.shiftPressed,
             id: this._dragableBoundaryID,
             status: 'dragging',
           });
-          this.updateAllSegments(true);
-          this.layers?.overlay.batchDraw();
+          this.refreshSegmentsAfterBoundaryDrag(affectedIDs);
         }
       }
     }
@@ -2818,7 +2875,6 @@ export class AudioViewerService {
         absXTime >= this._drawnSelection.start.samples &&
         absXTime <= this._drawnSelection.end.samples
       ) {
-        // some part selected
         const segm1 = betweenWhichSegment(
           this.annotation.currentLevel.items as OctraAnnotationSegment<ASRContext>[],
           this._drawnSelection.start.samples,
@@ -2838,7 +2894,6 @@ export class AudioViewerService {
               segm2.getFirstLabelWithoutName('Speaker')?.value === ''))
         ) {
           if (this.drawnSelection.start.samples > 0) {
-            // prevent setting boundary if first sample selected
             this.addSegment(this._drawnSelection.start);
           }
 
@@ -2865,8 +2920,6 @@ export class AudioViewerService {
           };
         }
       } else {
-        // no selection
-
         this.addSegment(this.audioManager!.createSampleUnit(Math.round(absXTime)));
 
         return {
@@ -2884,38 +2937,29 @@ export class AudioViewerService {
   }
 
   /**
-   * get selection of segment
-   * @returns AudioSelection
+   * get selection of segment (handles exact boundary positions cleanly via >= / <=)
    */
   public getSegmentSelection(positionSamples: number): AudioSelection | undefined {
-    // complex decision needed because there are no segments at position 0 and the end of the file
     let result = undefined;
-    if (this.annotation?.currentLevel?.items && this.annotation.currentLevel.items.length > 0) {
+    if (this.annotation?.currentLevel?.items && this.annotation.currentLevel.items.length > 0 && this.audioManager !== undefined) {
       const segments = this.annotation.currentLevel.items;
-      const length = this.annotation.currentLevel.items.length;
+      const length = segments.length;
+      const firstSegment = segments[0] as OctraAnnotationSegment<ASRContext>;
+      const lastSegment = segments[length - 1] as OctraAnnotationSegment<ASRContext>;
 
-      if (length > 0 && segments !== undefined && this.audioManager !== undefined) {
-        const firstSegment = segments[0] as OctraAnnotationSegment<ASRContext>;
-        const lastSegment = segments[segments.length - 1] as OctraAnnotationSegment<ASRContext>;
+      if (firstSegment.time.samples !== lastSegment.time.samples) {
+        if (positionSamples < firstSegment.time.samples) {
+          result = new AudioSelection(this.audioManager.createSampleUnit(0), firstSegment.time);
+        } else if (positionSamples > lastSegment.time.samples) {
+          result = new AudioSelection(lastSegment.time.clone(), this.audioManager.resource.info.duration);
+        } else {
+          for (let i = 1; i < length; i++) {
+            const currentSegment = segments[i] as OctraAnnotationSegment<ASRContext>;
+            const previousSegment = segments[i - 1] as OctraAnnotationSegment<ASRContext>;
 
-        if (firstSegment.time.samples !== lastSegment.time.samples) {
-          if (positionSamples < firstSegment.time.samples) {
-            // select in first Boundary
-            result = new AudioSelection(this.audioManager.createSampleUnit(0), firstSegment.time);
-          } else if (positionSamples > lastSegment.time.samples) {
-            // select in first Boundary
-            const seg = lastSegment.time.clone();
-            result = new AudioSelection(seg, this.audioManager.resource.info.duration);
-          } else {
-            for (let i = 1; i < length; i++) {
-              const currentSegment = segments[i] as OctraAnnotationSegment<ASRContext>;
-              const previousSegment = segments[i - 1] as OctraAnnotationSegment<ASRContext>;
-
-              if (previousSegment?.time !== undefined && currentSegment?.time !== undefined) {
-                if (positionSamples > previousSegment.time.samples && positionSamples < currentSegment.time.samples) {
-                  result = new AudioSelection(previousSegment.time, currentSegment.time);
-                  return result;
-                }
+            if (previousSegment?.time !== undefined && currentSegment?.time !== undefined) {
+              if (positionSamples >= previousSegment.time.samples && positionSamples <= currentSegment.time.samples) {
+                return new AudioSelection(previousSegment.time, currentSegment.time);
               }
             }
           }
@@ -2932,20 +2976,10 @@ export class AudioViewerService {
     if (this._mouseCursor !== undefined && this.audioChunk !== undefined && this.audioManager !== undefined) {
       if (samples > 0) {
         const mouseCursorPosition = this._mouseCursor.samples;
-        if (
-          (direction === 'left' || direction === 'right') &&
-          ((mouseCursorPosition >= this.audioChunk.time.start.samples + samples && direction === 'left') ||
-            (mouseCursorPosition <= this.audioChunk.time.end.samples - samples && direction === 'right'))
-        ) {
-          if (direction === 'left') {
-            if (this._mouseCursor.samples >= this.audioChunk.time.start.samples + samples) {
-              this._mouseCursor = this._mouseCursor.sub(this.audioManager.createSampleUnit(samples));
-            }
-          } else if (direction === 'right') {
-            if (this._mouseCursor.samples <= this.audioChunk.time.end.samples - samples) {
-              this._mouseCursor = this._mouseCursor.add(this.audioManager.createSampleUnit(samples));
-            }
-          }
+        if (direction === 'left' && mouseCursorPosition >= this.audioChunk.time.start.samples + samples) {
+          this._mouseCursor = this._mouseCursor.sub(this.audioManager.createSampleUnit(samples));
+        } else if (direction === 'right' && mouseCursorPosition <= this.audioChunk.time.end.samples - samples) {
+          this._mouseCursor = this._mouseCursor.add(this.audioManager.createSampleUnit(samples));
         }
       } else {
         throw new Error('can not move cursor by given samples. Number of samples less than 0.');
@@ -2954,15 +2988,7 @@ export class AudioViewerService {
   }
 
   /**
-   *
    * IMPORTANT! DON'T make async from this method, because it's not working with async in a web worker!
-   *
-   * @param width
-   * @param height
-   * @param channel
-   * @param interval
-   * @param roundValues
-   * @param xZoom
    */
   private computeDisplayData = (
     width: number,
@@ -2975,10 +3001,11 @@ export class AudioViewerService {
     roundValues: boolean,
     xZoom: number,
   ) => {
-    return new Promise<number[]>((resolve, reject) => {
+    return new Promise<Float32Array>((resolve, reject) => {
       if (interval.start !== undefined && interval.end !== undefined && interval.end >= interval.start) {
-        const minMaxArray = [];
         const len = interval.end - interval.start;
+        const minMaxArray = new Float32Array(Math.max(0, width) * 2);
+        let writeIdx = 0;
 
         let min = 0;
         let max = 0;
@@ -3006,55 +3033,59 @@ export class AudioViewerService {
           }
 
           for (let j = offset; j < maxIndex; j++) {
-            floatValue = channel[j];
-
-            val = floatValue;
-            max = Math.max(max, val);
-            min = Math.min(min, val);
+            val = channel[j];
+            if (val > max) {
+              max = val;
+            }
+            if (val < min) {
+              min = val;
+            }
           }
 
           if (roundValues) {
-            minMaxArray.push(Math.round(min * yZoom));
-            minMaxArray.push(Math.round(max * yZoom));
+            minMaxArray[writeIdx++] = Math.round(min * yZoom);
+            minMaxArray[writeIdx++] = Math.round(max * yZoom);
           } else {
-            minMaxArray.push(min * yZoom);
-            minMaxArray.push(max * yZoom);
+            minMaxArray[writeIdx++] = min * yZoom;
+            minMaxArray[writeIdx++] = max * yZoom;
           }
         }
 
-        (channel as any) = undefined;
-        resolve(minMaxArray);
+        resolve(writeIdx === minMaxArray.length ? minMaxArray : minMaxArray.subarray(0, writeIdx));
       } else {
         reject('interval.end is less than interval.start');
       }
     });
   };
 
-  private calculateZoom(height: number, width: number, minmaxarray: number[]) {
+  private calculateZoom(height: number, width: number, minmaxarray: ArrayLike<number>) {
     if (this._settings.justifySignalHeight) {
-      // justify height to maximum top border
       let maxZoomX = 0;
       let maxZoomY = 0;
       const timeLineHeight = this._settings.timeline.enabled ? this._settings.timeline.height : 0;
       let maxZoomYMin = height / 2;
-      const xMax = this.AudioPxWidth;
+      const xMax = Math.min(this.AudioPxWidth, minmaxarray.length - 1);
 
-      // get_max_signal_length
       for (let i = 0; i <= xMax; i++) {
         maxZoomX = i;
-
-        if (isNaN(minmaxarray[i])) {
+        const val = minmaxarray[i];
+        if (Number.isNaN(val)) {
           break;
         }
-        maxZoomY = Math.max(maxZoomY, minmaxarray[i]);
-        maxZoomYMin = Math.min(maxZoomYMin, minmaxarray[i]);
+        if (val > maxZoomY) {
+          maxZoomY = val;
+        }
+        if (val < maxZoomYMin) {
+          maxZoomYMin = val;
+        }
       }
 
-      let rest = height - timeLineHeight - (maxZoomY + Math.abs(maxZoomYMin));
+      const span = maxZoomY + Math.abs(maxZoomYMin);
+      let rest = height - timeLineHeight - span;
       rest = Math.floor(rest - 2);
 
-      if (rest > 0) {
-        this._zoomY = rest / (maxZoomY + Math.abs(maxZoomYMin)) + 1;
+      if (rest > 0 && span > 0 && maxZoomX > 0) {
+        this._zoomY = rest / span + 1;
         this._zoomY = Math.floor(this._zoomY * 10) / 10;
         this._zoomX = width / maxZoomX;
       }
@@ -3076,102 +3107,84 @@ export class AudioViewerService {
       if (this.audioChunk !== undefined) {
         this.audioChunk.absolutePlayposition = this.audioChunk.time.start.clone();
       }
-      this.channelInitialized.next();
-      this.channelInitialized.complete();
+      // Keep channelInitialized open across chunk changes & resizes
+      this.emitInZone(this.channelInitialized, undefined);
     } catch (e) {
       console.error(e);
-      this.channelInitialized.error(e);
     }
   }
 
   private addNewSegmentOnCanvas(id: number) {
-    if (this.innerWidth !== undefined) {
-      const maxLineWidth = this.innerWidth;
-      let numOfLines = Math.ceil(this.AudioPxWidth / maxLineWidth);
-      if (!this.settings.multiLine) {
-        numOfLines = 1;
+    if (
+      this.innerWidth &&
+      this.audioManager !== undefined &&
+      this.layers !== undefined &&
+      this.layers.overlay !== undefined &&
+      this.currentLevel &&
+      this.audioTCalculator &&
+      this.currentLevel.items.length > 0 &&
+      this.audioChunk !== undefined
+    ) {
+      const numOfLines = Math.max(1, this.getNumberOfLines());
+      const segments = this.currentLevel.items as OctraAnnotationSegment[];
+      const i = this.getSegmentIndexById(id);
+      if (i < 0) {
+        return;
+      }
+      const segment = segments[i];
+      const { startIndex, endIndex } = getSegmentsOfRange(segments, this.audioChunk.time.start, this.audioChunk.time.end);
+      const root: Konva.Group | Konva.Layer = this.segmentsRootGroup ?? this.overlayRootContainer ?? this.layers.overlay;
+
+      const createdShapes = this.createSegmentOnCanvas(
+        numOfLines,
+        {
+          index: i,
+          segment,
+        },
+        { start: startIndex, end: endIndex },
+      );
+
+      if (createdShapes) {
+        this.segmentNodes.set(segment.id, createdShapes.overlayGroup);
+        root.add(createdShapes.overlayGroup);
       }
 
+      // update/add boundary
       if (
-        this.audioManager !== undefined &&
-        this.layers !== undefined &&
-        this.layers.overlay !== undefined &&
-        this.currentLevel &&
-        this.audioTCalculator &&
-        this.currentLevel.items.length > 0 &&
-        this.audioChunk !== undefined
+        segment.time.samples !== this.audioManager.resource.info.duration.samples &&
+        segment.time.samples <= this.audioManager.resource.info.duration.samples
       ) {
-        const segments = this.currentLevel.items as OctraAnnotationSegment[];
-        const i = this.currentLevel.items.findIndex((a) => a.id === id);
-        const segment = segments[i];
-        const start = segment.time.sub(this.audioChunk.time.start);
-        const absX = this.audioTCalculator.samplestoAbsX(start, this.audioChunk.time.duration);
-        const y =
-          (this.innerWidth < this.AudioPxWidth ? Math.floor(absX / this.innerWidth) : 0) * (this.settings.lineheight + this.settings.margin.top);
-        const { startIndex, endIndex } = getSegmentsOfRange(
-          this.currentLevel.items as OctraAnnotationSegment[],
-          this.audioChunk.time.start,
-          this.audioChunk.time.end,
-        );
-        const root: Konva.Group | Konva.Layer = this.layers.overlay;
-
-        const boundariesToDraw: {
-          x: number;
-          y: number;
-          num: number;
-          id: number;
-        }[] = [];
-
-        const createdShapes = this.createSegmentOnCanvas(
-          numOfLines,
-          {
-            index: i,
-            segment: segment,
-          },
-          { start: startIndex, end: endIndex },
-        );
-
-        if (createdShapes) {
-          root.add(createdShapes.overlayGroup);
+        const pos = this.computeBoundaryPosition(segment);
+        if (pos) {
+          this.drawNewBoundaries([
+            {
+              x: pos.x,
+              y: pos.y,
+              num: i,
+              id: segment.id,
+            },
+          ]);
         }
-
-        // draw boundary
-        if (
-          segment.time.samples !== this.audioManager.resource.info.duration.samples &&
-          segment.time.samples <= this.audioManager.resource.info.duration.samples
-        ) {
-          let relX = 0;
-          if (this.settings.multiLine) {
-            relX = (absX % this.innerWidth) + this.settings.margin.left;
-          } else {
-            relX = absX + this.settings.margin.left;
-          }
-
-          boundariesToDraw.push({
-            x: relX,
-            y,
-            num: i,
-            id: segment.id,
-          });
-        }
-
-        this.drawNewBoundaries(boundariesToDraw);
       }
     }
   }
 
-  private timeLabelSceneFunction = (y: number, numOfLines: number, context: Konva.Context, shape: Konva.Shape) => {
+  private timeLabelSceneFunction = (numOfLines: number, context: Konva.Context, _shape: Konva.Shape) => {
     if (
       this.canvasElements?.lastLine !== undefined &&
       this.layers !== undefined &&
       this.stage !== undefined &&
       this.audioChunk !== undefined &&
-      this.innerWidth !== undefined &&
       this.innerWidth
     ) {
-      for (let j = 0; j < numOfLines; j++) {
-        // draw time label
-        y = j * (this.settings.lineheight + this.settings.margin.top);
+      const rowH = this.rowHeight;
+      const maxDuration = this.audioChunk.time.duration.unix;
+      const startLine = this.viewport ? Math.max(0, Math.floor(this.viewport.y / rowH)) : 0;
+      const endLine = this.viewport ? Math.min(numOfLines - 1, Math.ceil((this.viewport.y + this.viewport.height) / rowH)) : numOfLines - 1;
+
+      context.fillStyle = 'dimgray';
+      for (let j = startLine; j <= endLine; j++) {
+        const y = j * rowH;
 
         let startTime = this.audioChunk.time.start.unix + j * (this.secondsPerLine * 1000);
         let endTime = 0;
@@ -3184,22 +3197,20 @@ export class AudioViewerService {
           endTime = this.audioChunk.time.start.unix + this.audioChunk.time.duration.unix;
         }
 
-        const pipe = new TimespanPipe();
-        const maxDuration = this.audioChunk.time.duration.unix;
-        const startTimeString = pipe.transform(startTime, {
+        const startTimeString = this.timespanPipe.transform(startTime, {
           showHour: true,
           showMilliSeconds: !this.settings.multiLine,
           maxDuration,
         });
-        const endTimeString = pipe.transform(endTime, {
+        const endTimeString = this.timespanPipe.transform(endTime, {
           showHour: true,
           showMilliSeconds: !this.settings.multiLine,
           maxDuration,
         });
-        const length = this.layers.overlay.getContext().measureText(startTimeString).width;
-        context.fillStyle = 'dimgray';
+        const textWidth = context.measureText(endTimeString).width;
+        const lineW = AudioViewerLayout.getLineWidth(j, numOfLines, this.innerWidth, this.canvasElements.lastLine.width());
         context.fillText(startTimeString, 0, y + 8);
-        context.fillText(endTimeString, (j < numOfLines - 1 ? this.innerWidth : this.canvasElements.lastLine.width()) - length - 10, y + 8);
+        context.fillText(endTimeString, lineW - textWidth - 10, y + 8);
       }
     }
   };
@@ -3212,9 +3223,10 @@ export class AudioViewerService {
     changeTranscript?: (transcript: string) => string,
   ) {
     if (this.annotation?.currentLevel) {
-      this.annotation?.removeItemByIndex(index, silenceCode, mergeTranscripts, changeTranscript);
+      this.annotation.removeItemByIndex(index, silenceCode, mergeTranscripts, changeTranscript);
+      this.rebuildSegmentIndexMap();
       if (triggerChange) {
-        this.currentLevelChange.emit({
+        this.emitInZone(this.currentLevelChange, {
           type: 'remove',
           items: [
             {
@@ -3226,7 +3238,7 @@ export class AudioViewerService {
             mergeTranscripts,
           },
         });
-        this.annotationChange.emit(this.annotation);
+        this.emitInZone(this.annotationChange, this.annotation);
       }
     } else {
       throw new Error("Can't remove segment by index: current level is undefined");
@@ -3235,7 +3247,7 @@ export class AudioViewerService {
 
   public addSegment(start: SampleUnit, value?: string) {
     const result = this.annotation!.addItemToCurrentLevel(start, value ? [new OLabel(this.currentLevel!.name, value)] : undefined);
-    this.currentLevelChange.emit({
+    this.emitInZone(this.currentLevelChange, {
       type: 'add',
       items: [
         {
@@ -3243,12 +3255,12 @@ export class AudioViewerService {
         },
       ],
     });
-    this.annotationChange.emit(result);
+    this.emitInZone(this.annotationChange, result);
   }
 
   public changeSegment(start: SampleUnit, segment: OctraAnnotationSegment) {
     const result = this.annotation!.changeCurrentSegmentBySamplePosition(start, segment);
-    this.currentLevelChange.emit({
+    this.emitInZone(this.currentLevelChange, {
       type: 'change',
       items: [
         {
@@ -3256,273 +3268,14 @@ export class AudioViewerService {
         },
       ],
     });
-    this.annotationChange.emit(result);
+    this.emitInZone(this.annotationChange, result);
   }
 
   getChanges(
     oldAnnotation: OctraAnnotation<ASRContext, OctraAnnotationSegment>,
     newAnnotation: OctraAnnotation<ASRContext, OctraAnnotationSegment>,
   ): AnnotationChange[] {
-    if (!oldAnnotation || !newAnnotation) {
-      return [];
-    }
-
-    const result: AnnotationChange[] = [];
-    const state: {
-      old: {
-        levelIDs: number[];
-        itemIDs: number[];
-        linkIDs: number[];
-      };
-      new: {
-        levelIDs: number[];
-        itemIDs: number[];
-        linkIDs: number[];
-      };
-    } = {
-      old: {
-        levelIDs: [],
-        itemIDs: [],
-        linkIDs: [],
-      },
-      new: {
-        levelIDs: [],
-        itemIDs: [],
-        linkIDs: [],
-      },
-    };
-
-    // first read all IDs
-    const readIDs: (annotation: OctraAnnotation<ASRContext, OctraAnnotationSegment>) => {
-      levelIDs: number[];
-      itemIDs: number[];
-      linkIDs: number[];
-    } = (annotation: OctraAnnotation<ASRContext, OctraAnnotationSegment>) => {
-      const idResult: {
-        levelIDs: number[];
-        itemIDs: number[];
-        linkIDs: number[];
-      } = {
-        levelIDs: [],
-        itemIDs: [],
-        linkIDs: [],
-      };
-
-      // read level ids
-      for (const level of annotation.levels) {
-        idResult.levelIDs.push(level.id);
-        for (const item of level.items) {
-          idResult.itemIDs.push(item.id);
-        }
-      }
-
-      // read link ids
-      for (const link of annotation.links) {
-        idResult.linkIDs.push(link.id);
-      }
-
-      return idResult;
-    };
-
-    state.old = readIDs(oldAnnotation);
-    state.new = readIDs(newAnnotation);
-
-    // iterate old annotation and compare with new annotation
-    for (const oldAnnoLevel of oldAnnotation.levels) {
-      const newLevel = newAnnotation.levels.find((a) => a.id === oldAnnoLevel.id);
-
-      if (!newLevel) {
-        // level was removed
-        result.push({
-          type: 'remove',
-          affectedLevelID: oldAnnoLevel.id,
-          level: {
-            old: oldAnnoLevel,
-            new: undefined,
-          },
-        });
-      } else {
-        for (const item of oldAnnoLevel.items) {
-          const found = newLevel.items.find((a) => a.id === item.id);
-
-          if (found) {
-            // compare changes
-            if (item.type === found.type) {
-              if (item.type === 'segment' && found.type === 'segment') {
-                if (!(item as OctraAnnotationSegment).isEqualWith(found as OctraAnnotationSegment)) {
-                  // changed
-                  result.push({
-                    type: 'change',
-                    affectedLevelID: newLevel.id,
-                    level: {
-                      old: newLevel,
-                      new: newLevel,
-                    },
-                    item: {
-                      old: item,
-                      new: found,
-                    },
-                  });
-                }
-                state.old.itemIDs = state.old.itemIDs.filter((a) => a !== item.id);
-                state.new.itemIDs = state.new.itemIDs.filter((a) => a !== item.id);
-              } else if (item.type === 'event' && found.type === 'event') {
-                if (!(item as OctraAnnotationEvent).isEqualWith(found as OctraAnnotationEvent)) {
-                  // changed
-                  result.push({
-                    type: 'change',
-                    affectedLevelID: newLevel.id,
-                    level: {
-                      old: newLevel,
-                      new: newLevel,
-                    },
-                    item: {
-                      old: item,
-                      new: found,
-                    },
-                  });
-                }
-                state.old.itemIDs = state.old.itemIDs.filter((a) => a !== item.id);
-                state.new.itemIDs = state.new.itemIDs.filter((a) => a !== item.id);
-              } else if (item.type === 'item' && found.type === 'item') {
-                if (!(item as OItem).isEqualWith(found as OItem)) {
-                  // changed
-                  result.push({
-                    type: 'change',
-                    affectedLevelID: newLevel.id,
-                    level: {
-                      old: newLevel,
-                      new: newLevel,
-                    },
-                    item: {
-                      old: item,
-                      new: found,
-                    },
-                  });
-                }
-                state.old.itemIDs = state.old.itemIDs.filter((a) => a !== item.id);
-                state.new.itemIDs = state.new.itemIDs.filter((a) => a !== item.id);
-              } else {
-                throw new Error("Can't find correct item instance");
-              }
-            } else {
-              // types changed
-              result.push({
-                type: 'change',
-                affectedLevelID: newLevel.id,
-                level: {
-                  old: newLevel,
-                  new: newLevel,
-                },
-                item: {
-                  old: item,
-                  new: found,
-                },
-              });
-              state.old.itemIDs = state.old.itemIDs.filter((a) => a !== item.id);
-              state.new.itemIDs = state.new.itemIDs.filter((a) => a !== item.id);
-            }
-          } else {
-            // newAnnotation doesn't have this item => was removed
-            result.push({
-              type: 'remove',
-              affectedLevelID: newLevel.id,
-              item: {
-                old: item,
-                new: undefined,
-              },
-            });
-            state.old.itemIDs = state.old.itemIDs.filter((a) => a !== item.id);
-            state.new.itemIDs = state.new.itemIDs.filter((a) => a !== item.id);
-          }
-        }
-        state.old.levelIDs = state.old.levelIDs.filter((a) => a !== oldAnnoLevel.id);
-        state.new.levelIDs = state.new.levelIDs.filter((a) => a !== oldAnnoLevel.id);
-      }
-    }
-    if (state.new.levelIDs.length > 0) {
-      // new levels added
-      for (const id of state.new.levelIDs) {
-        const level: OctraAnnotationAnyLevel<OctraAnnotationSegment> = newAnnotation.levels.find((a) => a.id === id)!;
-        result.push({
-          type: 'add',
-          affectedLevelID: level.id,
-          level: {
-            old: undefined,
-            new: level,
-          },
-        });
-
-        state.new.itemIDs = state.new.itemIDs.filter((a) => level.items.find((b) => b.id === a) === undefined);
-      }
-    }
-
-    if (state.new.itemIDs.length > 0) {
-      // new levels added
-      for (const id of state.new.itemIDs) {
-        let item: AnnotationAnySegment | undefined;
-        const level: OctraAnnotationAnyLevel<OctraAnnotationSegment> = newAnnotation.levels.find((a) => {
-          const found = a.items.find((b) => b.id === id);
-          if (found) {
-            item = found;
-            return true;
-          }
-          return false;
-        })!;
-
-        result.push({
-          type: 'add',
-          affectedLevelID: level.id,
-          item: {
-            old: undefined,
-            new: item,
-          },
-          level: {
-            old: level,
-            new: level,
-          },
-        });
-      }
-    }
-
-    // iterate old links and compare with new annotation
-    for (const link of oldAnnotation.links) {
-      const found = newAnnotation.links.find((a) => a.id === link.id);
-      if (found) {
-        if (link.link.fromID !== found.link.fromID || link.link.toID !== found.link.toID) {
-          // changed
-          result.push({
-            type: 'change',
-            affectedLevelID: -1,
-            link: {
-              old: link,
-              new: found,
-            },
-          });
-          state.old.linkIDs = state.old.linkIDs.filter((a) => a !== link.id);
-          state.new.linkIDs = state.new.linkIDs.filter((a) => a !== link.id);
-        }
-      } else {
-        // removed
-        state.old.linkIDs = state.old.linkIDs.filter((a) => a !== link.id);
-      }
-    }
-
-    if (state.new.linkIDs.length > 0) {
-      for (const id of state.new.linkIDs) {
-        const link: OctraAnnotationLink = newAnnotation.links.find((a) => a.id === id)!;
-        result.push({
-          type: 'add',
-          affectedLevelID: -1,
-          link: {
-            old: undefined,
-            new: link,
-          },
-        });
-      }
-    }
-
-    return result;
+    return diffAnnotations(oldAnnotation, newAnnotation);
   }
 
   private transcriptBackgroundSceneFunc = (
@@ -3537,41 +3290,27 @@ export class AudioViewerService {
     context: Context,
     shape: Shape,
   ) => {
-    const viewY = lineInterval.from * (this.settings.lineheight + this.settings.margin.top);
-    const viewHeight = (lineInterval.to + 1) * (this.settings.lineheight + this.settings.margin.top) - viewY;
-
     if (this.layers !== undefined && this.stage !== undefined && this.canvasElements?.lastLine !== undefined && this.innerWidth !== undefined) {
+      const rowH = this.rowHeight;
+      const lastLineWidth = this.canvasElements.lastLine.width();
+      context.fillStyle = 'white';
+
       for (let j = lineInterval.from; j <= lineInterval.to; j++) {
-        const localY = j * (this.settings.lineheight + this.settings.margin.top);
+        const localY = j * rowH;
 
         if (segment?.time !== undefined) {
-          const lineWidth = j < numOfLines - 1 ? this.innerWidth : this.canvasElements.lastLine.width();
-          const select = this.getRelativeSelectionByLine(j, lineWidth, beginTime, segment?.time, this.innerWidth);
+          const lineWidth = AudioViewerLayout.getLineWidth(j, numOfLines, this.innerWidth, lastLineWidth);
+          const select = this.getRelativeSelectionByLine(j, lineWidth, beginTime, segment.time, this.innerWidth);
+          const { x, width: w } = AudioViewerLayout.clipSelectionToLine(select, lineWidth, {
+            minX: 1,
+            extendToLineEnd: j === numOfLines - 1 && isLastSegment,
+            extraEndPx: 1,
+          });
 
-          let w = 0;
-          let x = select.start;
-
-          if (select.start > -1 && select.end > -1) {
-            w = Math.abs(select.end - select.start);
+          if (w > 0) {
+            context.clearRect(x, localY + this.settings.lineheight - 20, w, 20);
+            context.fillRect(x, localY + this.settings.lineheight - 20, w, 20);
           }
-
-          if (select.start < 1 || select.start > lineWidth) {
-            x = 1;
-          }
-          if (select.end < 1) {
-            w = 0;
-          }
-          if (select.end < 1 || select.end > lineWidth) {
-            w = select.end;
-          }
-
-          if (j === numOfLines - 1 && isLastSegment) {
-            w = lineWidth - select.start + 1;
-          }
-
-          context.fillStyle = 'white';
-          context.clearRect(x, localY + this.settings.lineheight - 20, w, 20);
-          context.fillRect(x, localY + this.settings.lineheight - 20, w, 20);
         }
       }
       context.fillStrokeShape(shape);
@@ -3600,130 +3339,91 @@ export class AudioViewerService {
       this.canvasElements?.lastLine
     ) {
       if (sceneSegment && this.currentLevel.type === AnnotationLevelType.SEGMENT) {
+        const rowH = this.rowHeight;
+        const h = this.settings.lineheight;
+        const lastLineWidth = this.canvasElements.lastLine.width();
+        const isBlockedBy = sceneSegment.context?.asr?.isBlockedBy;
+        const labelValue = sceneSegment.getFirstLabelWithoutName('Speaker')?.value;
+
         for (let j = 0; j <= lineInterval.to - lineInterval.from; j++) {
-          const localY = j * (this.settings.lineheight + this.settings.margin.top);
+          const actualLine = j + lineInterval.from;
+          const localY = j * rowH;
+          const lineWidth = AudioViewerLayout.getLineWidth(actualLine, numOfLines, this.innerWidth, lastLineWidth);
+          const select = this.getRelativeSelectionByLine(actualLine, lineWidth, beginTime, sceneSegment.time, this.innerWidth);
 
-          if (this.innerWidth !== undefined) {
-            const startSecond = j * this.secondsPerLine;
-            let endSecond = 0;
+          const { x, width: w } = AudioViewerLayout.clipSelectionToLine(select, lineWidth, {
+            minX: 0,
+            extendToLineEnd: actualLine === numOfLines - 1 && isLastSegment,
+          });
 
-            if (numOfLines > 1) {
-              endSecond = Math.ceil(Math.min(startSecond + this.secondsPerLine, this.audioChunk.time.duration.seconds));
+          if (w <= 0) {
+            continue;
+          }
+
+          if (isBlockedBy === undefined) {
+            if (labelValue === undefined || labelValue === '') {
+              context.fillStyle = 'rgba(255,0,0,0.2)';
+            } else if (this.silencePlaceholder !== undefined && labelValue === this.silencePlaceholder) {
+              context.fillStyle = 'rgba(0,0,255,0.2)';
             } else {
-              endSecond = Math.ceil(this.audioChunk.time.duration.seconds);
+              context.fillStyle = 'rgba(0,128,0,0.2)';
             }
-
-            const pipe = new TimespanPipe();
-            const maxDuration = this.audioChunk.time.duration.unix;
-
-            const timeString = pipe.transform(endSecond * 1000, {
-              showHour: true,
-              showMilliSeconds: !this.settings.multiLine,
-              maxDuration,
-            });
-            const timestampWidth = this.layers.overlay.getContext().measureText(timeString).width;
-
-            const h = this.settings.lineheight;
-            const lineWidth = j < numOfLines - 1 ? this.innerWidth : this.canvasElements.lastLine.width();
-            const select = this.getRelativeSelectionByLine(j + lineInterval.from, lineWidth, beginTime, sceneSegment.time, this.innerWidth);
-            let w = 0;
-            let x = select.start;
-
-            if (select.start > -1 && select.end > -1) {
-              w = Math.abs(select.end - select.start);
+            context.clearRect(x, localY, w, h);
+            context.fillRect(x, localY, w, h);
+          } else {
+            let progressBarFillColor = '';
+            let progressBarForeColor = '';
+            if (isBlockedBy === ASRQueueItemType.ASR) {
+              context.fillStyle = 'rgba(255,191,0,0.5)';
+              progressBarFillColor = 'rgba(221,167,14,0.8)';
+              progressBarForeColor = 'black';
+            } else if (isBlockedBy === ASRQueueItemType.ASRMAUS) {
+              context.fillStyle = 'rgba(179,10,179,0.5)';
+              progressBarFillColor = 'rgba(179,10,179,0.8)';
+              progressBarForeColor = 'white';
+            } else if (isBlockedBy === ASRQueueItemType.MAUS) {
+              context.fillStyle = 'rgba(26,229,160,0.5)';
+              progressBarFillColor = 'rgba(17,176,122,0.8)';
+              progressBarForeColor = 'white';
             }
+            context.clearRect(x, localY, w, h);
+            context.fillRect(x, localY, w, h);
 
-            if (select.start < 1 || select.start > lineWidth) {
-              x = 0;
-            }
-            if (select.end < 1) {
-              w = 0;
-            }
-            if (select.end > lineWidth) {
-              w = select.end;
-            }
+            if (this.settings.showProgressBars && sceneSegment.context?.asr?.progressInfo !== undefined) {
+              // Compute timestampWidth lazily ONLY when actually drawing an ASR progress bar
+              const startSecond = actualLine * this.secondsPerLine;
+              const endSecond =
+                numOfLines > 1
+                  ? Math.ceil(Math.min(startSecond + this.secondsPerLine, this.audioChunk.time.duration.seconds))
+                  : Math.ceil(this.audioChunk.time.duration.seconds);
+              const timeString = this.timespanPipe.transform(endSecond * 1000, {
+                showHour: true,
+                showMilliSeconds: !this.settings.multiLine,
+                maxDuration: this.audioChunk.time.duration.unix,
+              });
+              const timestampWidth = context.measureText(timeString).width;
 
-            if (j === numOfLines - 1 && isLastSegment) {
-              w = lineWidth - select.start;
-            }
-
-            if (w === 0) {
-              // skip drawing empty rect
-              continue;
-            }
-
-            // console.log(`draw overlay for line ${j + lineInterval.from} and segment at ${sceneSegment.time.seconds}`);
-            if (sceneSegment.context?.asr?.isBlockedBy === undefined) {
-              // not blocked
-              if (
-                sceneSegment.getFirstLabelWithoutName('Speaker')?.value === undefined ||
-                sceneSegment.getFirstLabelWithoutName('Speaker')?.value === ''
-              ) {
-                context.fillStyle = 'rgba(255,0,0,0.2)';
-              } else if (
-                this.silencePlaceholder !== undefined &&
-                sceneSegment.getFirstLabelWithoutName('Speaker')?.value === this.silencePlaceholder
-              ) {
-                context.fillStyle = 'rgba(0,0,255,0.2)';
-              } else if (
-                sceneSegment.getFirstLabelWithoutName('Speaker')?.value !== undefined &&
-                sceneSegment.getFirstLabelWithoutName('Speaker')?.value !== ''
-              ) {
-                context.fillStyle = 'rgba(0,128,0,0.2)';
-              } else {
-                console.error(`Audioviewer shows black segment`);
+              let timeStampsWidth = 0;
+              if (w === lineWidth) {
+                timeStampsWidth = timestampWidth * 2;
+              } else if (x === 0 || select.start + w === lineWidth) {
+                timeStampsWidth = timestampWidth;
               }
-              context.clearRect(x, localY, w, h);
-              context.fillRect(x, localY, w, h);
-            } else {
-              // something running
-              let progressBarFillColor = '';
-              let progressBarForeColor = '';
-              if (sceneSegment.context?.asr?.isBlockedBy === ASRQueueItemType.ASR) {
-                // blocked by ASR
-                context.fillStyle = 'rgba(255,191,0,0.5)';
-                progressBarFillColor = 'rgba(221,167,14,0.8)';
-                progressBarForeColor = 'black';
-              } else if (sceneSegment.context?.asr?.isBlockedBy === ASRQueueItemType.ASRMAUS) {
-                context.fillStyle = 'rgba(179,10,179,0.5)';
-                progressBarFillColor = 'rgba(179,10,179,0.8)';
-                progressBarForeColor = 'white';
-              } else if (sceneSegment.context?.asr?.isBlockedBy === ASRQueueItemType.MAUS) {
-                context.fillStyle = 'rgba(26,229,160,0.5)';
-                progressBarFillColor = 'rgba(17,176,122,0.8)';
-                progressBarForeColor = 'white';
-              }
-              context.clearRect(x, localY, w, h);
-              context.fillRect(x, localY, w, h);
 
-              if (this.settings.showProgressBars) {
-                let timeStampsWidth = 0;
+              const progressWidth = w - timeStampsWidth - 20;
+              if (progressWidth > 10) {
+                const progressStart = x + 10 + (x === 0 ? timestampWidth : 0);
+                const loadedPixels = Math.round(progressWidth * (sceneSegment.context.asr.progressInfo.progress / 100));
 
-                if (w === lineWidth) {
-                  // time labels on both sides
-                  timeStampsWidth = timestampWidth * 2;
-                } else {
-                  if (x === 0 || select.start + w === lineWidth) {
-                    // time label on the left or on the right
-                    timeStampsWidth = timestampWidth;
-                  }
-                }
+                this.drawRoundedRect(context, progressStart, localY + 3, 15, progressWidth, 5, 'transparent', progressBarFillColor);
+                this.drawRoundedRect(context, progressStart, localY + 3, 15, loadedPixels, 5, progressBarFillColor);
 
-                const progressWidth = w - timeStampsWidth - 20;
-                if (progressWidth > 10 && sceneSegment.context?.asr?.progressInfo !== undefined) {
-                  const progressStart = x + 10 + (x === 0 ? timestampWidth : 0);
-                  const loadedPixels = Math.round(progressWidth * (sceneSegment.context?.asr?.progressInfo.progress / 100));
-
-                  this.drawRoundedRect(context, progressStart, localY + 3, 15, progressWidth, 5, 'transparent', progressBarFillColor);
-                  this.drawRoundedRect(context, progressStart, localY + 3, 15, loadedPixels, 5, progressBarFillColor);
-
-                  if (progressWidth > 100) {
-                    const progressString = `${sceneSegment.context?.asr?.progressInfo.statusLabel} ${sceneSegment.context?.asr?.progressInfo.progress}%`;
-                    const textLength = context.measureText(progressString).width;
-                    const textPosition = Math.round(progressStart + (progressWidth - textLength) / 2);
-                    context.fillStyle = progressStart + loadedPixels > textPosition && progressBarForeColor === 'white' ? 'white' : 'black';
-                    context.fillText(progressString, textPosition, localY + 14);
-                  }
+                if (progressWidth > 100) {
+                  const progressString = `${sceneSegment.context.asr.progressInfo.statusLabel} ${sceneSegment.context.asr.progressInfo.progress}%`;
+                  const textLength = context.measureText(progressString).width;
+                  const textPosition = Math.round(progressStart + (progressWidth - textLength) / 2);
+                  context.fillStyle = progressStart + loadedPixels > textPosition && progressBarForeColor === 'white' ? 'white' : 'black';
+                  context.fillText(progressString, textPosition, localY + 14);
                 }
               }
             }
@@ -3760,7 +3460,7 @@ export class AudioViewerService {
       context.fill();
     }
     if (strokeColor !== undefined) {
-      context.strokeWidth = 1;
+      context.lineWidth = 1;
       context.strokeStyle = strokeColor;
       context.stroke();
     }
@@ -3782,21 +3482,27 @@ export class AudioViewerService {
         fill: this.settings.scrollbar.background.color,
         width: this.settings.scrollbar.width,
         height: this.size.height,
+        perfectDrawEnabled: false,
+        shadowForStrokeEnabled: false,
       });
       group.add(background);
 
+      const totalContentHeight = Math.max(1, this.canvasElements.lastLine.y() + this.canvasElements.lastLine.height());
       const rest = this.settings.scrollbar.width - this.settings.scrollbar.selector.width;
+      const selectorHeight = Math.max(16, Math.min(background.height(), (background.height() / totalContentHeight) * background.height()));
       const selector = new Konva.Rect({
         stroke: this.settings.scrollbar.selector.stroke,
         strokeWidth: this.settings.scrollbar.selector.strokeWidth,
         fill: this.settings.scrollbar.selector.color,
         width: this.settings.scrollbar.selector.width,
-        height: (background.height() / (this.canvasElements.lastLine.y() + this.canvasElements.lastLine.height())) * background.height(),
+        height: selectorHeight,
         x: rest > 0 ? rest / 2 : 0,
         draggable: true,
+        perfectDrawEnabled: false,
+        shadowForStrokeEnabled: false,
         dragBoundFunc: (pos) => {
           if (this.size?.height !== undefined && this.innerWidth !== undefined) {
-            pos.x = this.innerWidth - (rest > 0 ? rest / 2 : 0);
+            pos.x = this.innerWidth + this.settings.margin.left + (rest > 0 ? rest / 2 : 0);
             pos.y = Math.max(Math.min(pos.y, this.size.height - selector.height()), 0);
             return pos;
           }
@@ -3831,85 +3537,74 @@ export class AudioViewerService {
       this.drawnSelection.length > 0 &&
       this.stage !== undefined &&
       this.layers !== undefined &&
-      this.innerWidth !== undefined
+      this.innerWidth !== undefined &&
+      lineNum > -1 &&
+      lineNum < this.selectionRectNodes.length
     ) {
-      // draw gray selection
       const select = this.getRelativeSelectionByLine(lineNum, lineWidth, this.drawnSelection.start, this.drawnSelection.end, this.innerWidth);
+      const { x, width: w } = AudioViewerLayout.clipSelectionToLine(select, lineWidth, { minX: 1 });
 
-      const selections = this.layers.overlay.find('.selection');
-      if (selections.length > lineNum && selections.length > 0) {
-        if (lineNum > -1 && select) {
-          const left = select.start;
-          const right = select.end;
-          let x = left > right ? right : left;
-
-          let w = 0;
-
-          if (left > -1 && right > -1) {
-            w = Math.abs(right - left);
-          }
-
-          // draw selection rectangle
-          if (left < 1 || left > lineWidth) {
-            x = 1;
-          }
-          if (right < 1) {
-            w = 0;
-          }
-          if (right < 1 || right > lineWidth) {
-            w = right;
-          }
-
-          if (w > 0) {
-            selections[lineNum].width(w);
-            selections[lineNum].x(x);
-          }
-        }
+      if (w > 0) {
+        const rect = this.selectionRectNodes[lineNum];
+        rect.width(w);
+        rect.x(x);
       }
     }
   };
 
   private resetSelection() {
-    if (this.layers?.overlay) {
-      this.layers.overlay.find('.selection').forEach((child) => {
-        child.width(0);
-        child.x(0);
-      });
+    for (let i = 0; i < this.selectionRectNodes.length; i++) {
+      const rect = this.selectionRectNodes[i];
+      if (rect.width() !== 0 || rect.x() !== 0) {
+        rect.width(0);
+        rect.x(0);
+      }
     }
   }
 
   private drawWholeSelection() {
-    // draw selection
-    this.resetSelection();
-    if (this.layers !== undefined && this.audioChunk !== undefined && this.canvasElements?.lastLine) {
-      if (
-        this.drawnSelection !== undefined &&
-        !this.drawnSelection.duration.equals(this.audioChunk.time.duration) &&
-        this.drawnSelection.duration.samples !== 0 &&
-        this.audioTCalculator !== undefined &&
-        this.innerWidth
-      ) {
-        this.drawnSelection.checkSelection();
-        const selStart = this.audioTCalculator.samplestoAbsX(this.drawnSelection.start);
-        const selEnd = this.audioTCalculator.samplestoAbsX(this.drawnSelection.end);
-        const lineNum1 = this.innerWidth < this.AudioPxWidth && this.settings.multiLine ? Math.floor(selStart / this.innerWidth) : 0;
-        const lineNum2 = this.innerWidth < this.AudioPxWidth && this.settings.multiLine ? Math.floor(selEnd / this.innerWidth) : 0;
-        const numOfLines = this.getNumberOfLines();
+    if (!this.layers || !this.audioChunk || !this.canvasElements?.lastLine) {
+      return;
+    }
+
+    const sel = this.drawnSelection;
+    const hasSelection =
+      sel !== undefined &&
+      !sel.duration.equals(this.audioChunk.time.duration) &&
+      sel.duration.samples !== 0 &&
+      this.audioTCalculator !== undefined &&
+      !!this.innerWidth;
+
+    const nextKey = hasSelection ? `${sel!.start.samples}:${sel!.end.samples}` : 'empty';
+    if (nextKey === this.lastDrawnSelectionKey) {
+      return;
+    }
+    this.lastDrawnSelectionKey = nextKey;
+
+    this.ngZone.runOutsideAngular(() => {
+      this.resetSelection();
+      if (hasSelection && sel && this.audioTCalculator && this.innerWidth && this.canvasElements.lastLine) {
+        sel.checkSelection();
+        const selStart = this.audioTCalculator.samplestoAbsX(sel.start.sub(this.audioChunk!.time.start));
+        const selEnd = this.audioTCalculator.samplestoAbsX(sel.end.sub(this.audioChunk!.time.start));
+        const isMulti = this.innerWidth < this.AudioPxWidth && this.settings.multiLine;
+        const numOfLines = Math.max(1, this.getNumberOfLines());
+        const lineNum1 = isMulti ? Math.max(0, Math.min(numOfLines - 1, Math.floor(selStart / this.innerWidth))) : 0;
+        const lineNum2 = isMulti ? Math.max(0, Math.min(numOfLines - 1, Math.floor(selEnd / this.innerWidth))) : 0;
+        const lastLineW = this.canvasElements.lastLine.width();
 
         for (let j = lineNum1; j <= lineNum2; j++) {
-          const lineWidth = j < numOfLines - 1 ? this.innerWidth : this.canvasElements.lastLine.width();
+          const lineWidth = AudioViewerLayout.getLineWidth(j, numOfLines, this.innerWidth, lastLineW);
           this.drawSelection(j, lineWidth);
         }
       }
-      this.layers.overlay.batchDraw();
-    }
+      // Only redraws the ultra-lightweight selection layer (never redraws overlay/segments/transcripts)
+      this.layers?.selection.batchDraw();
+    });
   }
 
   private getNumberOfLines() {
-    if (this.innerWidth !== undefined) {
-      return Math.ceil(this.AudioPxWidth / this.innerWidth);
-    }
-    return -1;
+    return AudioViewerLayout.getNumberOfLines(this.AudioPxWidth, this.innerWidth, this.settings.multiLine);
   }
 
   private changeMouseCursorSamples = (newValue: SampleUnit) => {
@@ -3917,18 +3612,19 @@ export class AudioViewerService {
       this.canvasElements?.mouseCaret !== undefined &&
       this.layers !== undefined &&
       this.audioTCalculator !== undefined &&
-      this.innerWidth !== undefined
+      this.innerWidth !== undefined &&
+      this.innerWidth > 0 &&
+      this.audioChunk !== undefined
     ) {
-      const absX = this.audioTCalculator.samplestoAbsX(newValue);
-      const lines = Math.floor(absX / this.innerWidth);
-      const x = absX % this.innerWidth;
-      const y = lines * (this.settings.lineheight + this.settings.margin.top);
+      const absX = this.audioTCalculator.samplestoAbsX(newValue.sub(this.audioChunk.time.start));
+      const lines = this.settings.multiLine ? Math.floor(absX / this.innerWidth) : 0;
+      const x = this.settings.multiLine ? absX % this.innerWidth : absX;
+      const y = lines * this.rowHeight;
 
-      this.canvasElements.mouseCaret.position({
-        x,
-        y,
+      this.ngZone.runOutsideAngular(() => {
+        this.canvasElements.mouseCaret?.position({ x, y });
+        this.layers?.mouseCaret.batchDraw();
       });
-      this.layers.playhead.batchDraw();
     }
   };
 
@@ -3937,42 +3633,39 @@ export class AudioViewerService {
    */
   private afterAudioEnded = () => {
     if (this.audioChunk !== undefined && !this.audioChunk.replay) {
-      // let cursor jump to start
       this.audioChunk.absolutePlayposition = this.audioChunk.selection.start.clone();
-      this.drawnSelection = this.drawnSelection !== undefined ? this.drawnSelection?.clone() : undefined;
+      this.drawnSelection = this.drawnSelection !== undefined ? this.drawnSelection.clone() : undefined;
     }
 
-    this.updatePlayCursor();
-    if (this.layers !== undefined) {
-      this.layers.playhead.batchDraw();
-    }
+    this.playheadController.syncImmediate(true);
   };
 
-  private removeSegmentFromCanvas(segmentID: number, oldAnnotation?: OctraAnnotation<any, any>) {
+  private removeSegmentFromCanvas(segmentID: number) {
     if (segmentID > -1) {
-      const overlayGroup = this.layers?.overlay.findOne(`#segment_${segmentID}`);
-      const boundary = this.layers?.boundaries.findOne(`#boundary_${segmentID}`);
-
+      const overlayGroup = this.segmentNodes.get(segmentID);
       if (overlayGroup !== undefined) {
-        overlayGroup.remove();
+        overlayGroup.destroy();
+        this.segmentNodes.delete(segmentID);
       }
+
+      const boundary = this.boundaryNodes.get(segmentID);
       if (boundary !== undefined) {
-        boundary.remove();
+        boundary.destroy();
+        this.boundaryNodes.delete(segmentID);
       }
     }
   }
 
   private redrawSegment(segmentID: number) {
     if (segmentID > -1) {
-      const overlayGroup = this.layers?.overlay.findOne(`#segment_${segmentID}`);
-      const boundary = this.layers?.boundaries.findOne(`#boundary_${segmentID}`);
-
-      if (overlayGroup !== undefined) {
-        overlayGroup.draw();
-      }
-      if (boundary !== undefined) {
-        boundary.draw();
-      }
+      this.ngZone.runOutsideAngular(() => {
+        if (this.segmentNodes.has(segmentID)) {
+          this.layers?.overlay.batchDraw();
+        }
+        if (this.boundaryNodes.has(segmentID)) {
+          this.layers?.boundaries.batchDraw();
+        }
+      });
     }
   }
 
@@ -3983,6 +3676,8 @@ export class AudioViewerService {
       y: 0,
       width: 3,
       height: this.settings.lineheight,
+      transformsEnabled: 'position',
+      listening: false,
     });
 
     const caret = new Konva.Line({
@@ -3990,6 +3685,9 @@ export class AudioViewerService {
       stroke: 'red',
       strokeWidth: 2,
       transformsEnabled: 'position',
+      perfectDrawEnabled: false,
+      shadowForStrokeEnabled: false,
+      listening: false,
     });
 
     group.add(caret);
@@ -4006,17 +3704,17 @@ export class AudioViewerService {
     ) {
       if (!this.refreshRunning) {
         this.refreshRunning = true;
-        this.updateAllSegments();
-        this.layers.overlay.batchDraw();
-        this.layers.boundaries.batchDraw();
-        this.refreshRunning = false;
+        try {
+          this.updateAllSegments(true);
+        } finally {
+          this.refreshRunning = false;
+        }
       }
     }
   };
 
   /**
    * use this function in order to update shortcuts.
-   * @param shortcuts
    */
   public updateShortcuts(shortcuts: ShortcutGroup) {
     this.settings.shortcuts = shortcuts;
@@ -4038,9 +3736,6 @@ export class AudioViewerService {
     segment: OctraAnnotationSegment,
     isLastSegment: boolean,
   ): number | undefined {
-    const viewY = lineNum1 * (this.settings.lineheight + this.settings.margin.top);
-    const viewHeight = (lineNum2 + 1) * (this.settings.lineheight + this.settings.margin.top) - viewY;
-
     if (
       text !== '' &&
       this.layers !== undefined &&
@@ -4050,80 +3745,61 @@ export class AudioViewerService {
       segment?.time !== undefined &&
       this.audioTCalculator !== undefined
     ) {
-      const y = lineNum1 * (this.settings.lineheight + this.settings.margin.top);
+      const rowH = this.rowHeight;
+      const lastLineW = this.canvasElements.lastLine.width();
+      const textYOffset = 5 + this.settings.margin.top + this.settings.margin.bottom;
+
       for (let j = lineNum1; j <= lineNum2; j++) {
-        const localY = (j + 1) * (this.settings.lineheight + this.settings.margin.top);
-
-        const lineWidth = j < numOfLines - 1 ? this.innerWidth : this.canvasElements.lastLine.width();
+        const localY = (j + 1) * rowH;
+        const lineWidth = AudioViewerLayout.getLineWidth(j, numOfLines, this.innerWidth, lastLineW);
         const select = this.getRelativeSelectionByLine(j, lineWidth, beginTime, segment.time, this.innerWidth);
-        let w = 0;
-        let x = select.start;
+        const { x, width: w } = AudioViewerLayout.clipSelectionToLine(select, lineWidth, {
+          minX: 1,
+          extendToLineEnd: j === numOfLines - 1 && isLastSegment,
+          extraEndPx: 1,
+        });
 
-        if (select.start > -1 && select.end > -1) {
-          w = Math.abs(select.end - select.start);
-        }
-
-        if (select.start < 1 || select.start > lineWidth) {
-          x = 1;
-        }
-        if (select.end < 1) {
-          w = 0;
-        }
-        if (select.end < 1 || select.end > lineWidth) {
-          w = select.end;
-        }
-
-        if (j === numOfLines - 1 && isLastSegment) {
-          w = lineWidth - select.start + 1;
+        if (w <= 4) {
+          continue;
         }
 
         if (lineNum1 === lineNum2) {
           let textLength = context.measureText(text).width;
           let newText = text;
-          // segment in same line
           if (textLength > w - 4) {
-            // crop text
-            const overflow = 1 - 1 / (textLength / (w - 35));
+            const overflow = 1 - 1 / (textLength / Math.max(1, w - 35));
             const charsToRemove = Math.ceil((text.length * overflow) / 2);
-            const start = Math.ceil(text.length / 2 - charsToRemove);
+            const start = Math.max(0, Math.ceil(text.length / 2 - charsToRemove));
             const end = start + charsToRemove * 2;
-            newText = text.substring(0, start);
-            newText += '...';
-            newText += text.substring(end);
+            newText = text.substring(0, start) + '...' + text.substring(end);
             textLength = context.measureText(newText).width;
           }
           const localX = (w - 4 - textLength) / 2 + x;
-          context.fillText(newText, localX, localY - 5 - this.settings.margin.top);
+          context.fillText(newText, localX, localY - textYOffset);
         } else {
-          const totalWidth = this.audioTCalculator.samplestoAbsX(segmentEnd.sub(beginTime));
+          const totalWidth = Math.max(1, this.audioTCalculator.samplestoAbsX(segmentEnd.sub(beginTime)));
 
           if (j === lineNum1) {
-            // current line is start line
             const ratio = w / totalWidth;
-
-            // crop text
-            let newText = text.substring(0, Math.floor(text.length * ratio) - 2);
+            let newText = text.substring(0, Math.max(0, Math.floor(text.length * ratio) - 2));
             const textLength = context.measureText(newText).width;
 
-            if (textLength > w) {
-              // crop text
+            if (textLength > w && textLength > 0) {
               const leftHalf = w / textLength;
-              newText = newText.substring(0, Math.floor(newText.length * leftHalf) - 2);
+              newText = newText.substring(0, Math.max(0, Math.floor(newText.length * leftHalf) - 2));
             }
             lastI = newText.length;
             newText += '...';
 
             const localX = (w - 4 - textLength) / 2 + x;
-            context.fillText(newText, localX, localY - 5 - this.settings.margin.top);
+            context.fillText(newText, localX, localY - textYOffset);
           } else if (j === lineNum2 && lastI !== undefined) {
-            // crop text
             let newText = text.substring(lastI);
             const textLength = context.measureText(newText).width;
 
-            if (textLength > w) {
-              // crop text
+            if (textLength > w && textLength > 0) {
               const leftHalf = w / textLength;
-              newText = newText.substring(0, Math.floor(newText.length * leftHalf) - 3);
+              newText = newText.substring(0, Math.max(0, Math.floor(newText.length * leftHalf) - 3));
               newText = '...' + newText + '...';
             } else if (text !== this.silencePlaceholder) {
               newText = '...' + newText;
@@ -4132,36 +3808,17 @@ export class AudioViewerService {
             }
 
             const localX = (w - 4 - textLength) / 2 + x;
-            context.fillText(newText, localX, localY - 5 - this.settings.margin.top);
+            context.fillText(newText, localX, localY - textYOffset);
             lastI = 0;
           } else if (lastI !== undefined) {
-            let w2 = 0;
-
-            if (lineNum1 > -1) {
-              const lastPart = this.getRelativeSelectionByLine(lineNum1, w, beginTime, segmentEnd, this.innerWidth);
-
-              if (lastPart.start > -1 && lastPart.end > -1) {
-                w2 = Math.abs(lastPart.end - lastPart.start);
-              }
-              if (lastPart.end < 1) {
-                w2 = 0;
-              }
-              if (lastPart.end < 1 || lastPart.end > lineWidth) {
-                w2 = lastPart.end;
-              }
-            }
-
             const ratio = w / totalWidth;
             const endIndex = lastI + Math.floor(text.length * ratio);
-
-            // placeholder
             let newText = text.substring(lastI, endIndex);
             const textLength = context.measureText(newText).width;
 
-            if (textLength > w) {
-              // crop text
+            if (textLength > w && textLength > 0) {
               const leftHalf = w / textLength;
-              newText = newText.substring(0, Math.floor(newText.length * leftHalf) - 3);
+              newText = newText.substring(0, Math.max(0, Math.floor(newText.length * leftHalf) - 3));
             }
             lastI += newText.length;
 
@@ -4172,7 +3829,7 @@ export class AudioViewerService {
             }
 
             const localX = (w - 4 - textLength) / 2 + x;
-            context.fillText(newText, localX, localY - 5 - this.settings.margin.top);
+            context.fillText(newText, localX, localY - textYOffset);
           }
         }
       }
@@ -4187,8 +3844,6 @@ export class AudioViewerService {
       const stageContainer = this.stage.container();
       stageContainer.tabIndex = 1;
 
-      // focus it
-      // also stage will be in focus on its click
       stageContainer.removeEventListener('keydown', this.onKeyDown);
       stageContainer.addEventListener('keydown', this.onKeyDown);
       stageContainer.removeEventListener('keyup', this.onKeyUp);
@@ -4201,16 +3856,19 @@ export class AudioViewerService {
   }
 
   public redraw() {
-    this.stage?.batchDraw();
+    this.ngZone.runOutsideAngular(() => {
+      this.stage?.batchDraw();
+    });
   }
 
   public redrawOverlay() {
-    this.layers?.overlay.batchDraw();
+    this.ngZone.runOutsideAngular(() => {
+      this.layers?.overlay.batchDraw();
+    });
   }
 
   private updateSize(stageWidth: number, stageHeight: number) {
     this.size = { width: stageWidth, height: stageHeight };
-    this.styles.height = stageHeight;
   }
 
   private initializeLayers() {
@@ -4224,6 +3882,10 @@ export class AudioViewerService {
           id: 'overlayLayer',
           listening: false,
         }),
+        selection: new Konva.Layer({
+          id: 'selectionLayer',
+          listening: false,
+        }),
         boundaries: new Konva.Layer({
           id: 'boundariesLayer',
         }),
@@ -4231,48 +3893,90 @@ export class AudioViewerService {
           id: 'playheadLayer',
           listening: false,
         }),
+        mouseCaret: new Konva.Layer({
+          id: 'mouseCaretLayer',
+          listening: false,
+        }),
         scrollBars: new Konva.Layer({
           id: 'scrollBars',
         }),
       };
 
+      // Event delegation on boundaries layer (3 listeners total instead of 3 per boundary)
+      this.layers.boundaries.on('mousedown', (evt) => {
+        const boundaryId = evt.target?.attrs?.['boundaryId'];
+        if (typeof boundaryId === 'number' && !this.settings.boundaries.readonly) {
+          this.dragableBoundaryID = boundaryId;
+        }
+      });
+      this.layers.boundaries.on('mouseenter', (evt) => {
+        const boundaryId = evt.target?.attrs?.['boundaryId'];
+        if (typeof boundaryId === 'number' && this.konvaContainer !== undefined) {
+          this.renderer?.setStyle(this.konvaContainer, 'cursor', 'move');
+        }
+      });
+      this.layers.boundaries.on('mouseleave', (evt) => {
+        const boundaryId = evt.target?.attrs?.['boundaryId'];
+        if (typeof boundaryId === 'number' && this.konvaContainer !== undefined) {
+          this.renderer?.setStyle(this.konvaContainer, 'cursor', 'auto');
+        }
+      });
+
       this.stage.on('wheel', this.onWheel);
     }
   }
 
-  private onWheel = (event: Konva.KonvaEventObject<any>) => {
+  private onWheel = (event: Konva.KonvaEventObject<WheelEvent>) => {
     if (this.canvasElements?.scrollBar !== undefined && this.canvasElements?.scrollbarSelector !== undefined && this.size?.height !== undefined) {
       event.evt.preventDefault();
       let newY = Math.max(0, Math.min(this.canvasElements.scrollBar.height(), this.canvasElements.scrollbarSelector.y() + event.evt.deltaY / 2));
       newY = Math.max(Math.min(newY, this.size.height - this.canvasElements.scrollbarSelector.height()), 0);
       this.canvasElements.scrollbarSelector.y(newY);
+      this.layers?.scrollBars.batchDraw();
       this.onScrollbarDragged();
     }
   };
 
   private scrollWithDeltaY(deltaY: number) {
-    if (this.layers !== undefined && this.stage !== undefined && this.canvasElements !== undefined && this.canvasElements.lastLine !== undefined) {
+    if (this.layers !== undefined && this.stage !== undefined && this.canvasElements?.lastLine !== undefined) {
       const newY = (this.canvasElements.lastLine.y() + this.canvasElements.lastLine.height()) * deltaY;
 
       if (newY !== this.layers.background.y()) {
-        // move all layers but keep scrollbars fixed
-        this.layers.background.y(newY);
-        this.layers.overlay.y(newY);
-        this.layers.boundaries.y(newY);
-        this.layers.playhead.y(newY);
-        this.updateViewPort();
-        this.showOnlyLinesInViewport();
-        this.updateAllSegments();
+        this.ngZone.runOutsideAngular(() => {
+          if (!this.layers) {
+            return;
+          }
+          // Move all content layers in lockstep while keeping scrollBars fixed
+          this.layers.background.y(newY);
+          this.layers.overlay.y(newY);
+          this.layers.selection.y(newY);
+          this.layers.boundaries.y(newY);
+          this.layers.playhead.y(newY);
+          this.layers.mouseCaret.y(newY);
+
+          this.updateViewPort();
+          this.showOnlyLinesInViewport();
+          this.syncVisibleSegments();
+          this.updateBoundaryVisibility();
+
+          this.layers.background.batchDraw();
+          this.layers.overlay.batchDraw();
+          this.layers.selection.batchDraw();
+          this.layers.boundaries.batchDraw();
+          this.layers.playhead.batchDraw();
+          this.layers.mouseCaret.batchDraw();
+        });
       }
     }
   }
 
   private onScrollbarDragged = () => {
     if (this.canvasElements.scrollbarSelector !== undefined && this.canvasElements?.scrollBar) {
-      // delta in %
-      const delta = this.canvasElements.scrollbarSelector.y() / this.canvasElements.scrollBar.height();
-
-      this.scrollWithDeltaY(-delta);
+      const scrollBarHeight = this.canvasElements.scrollBar.height();
+      if (scrollBarHeight > 0) {
+        const delta = this.canvasElements.scrollbarSelector.y() / scrollBarHeight;
+        this.scrollWithDeltaY(-delta);
+      }
     }
   };
 
@@ -4282,27 +3986,81 @@ export class AudioViewerService {
     container.removeEventListener('mouseup', this.mouseChange);
   }
 
-  private mouseChange = async (event: any) => {
+  private addEventListenersForContainer(container: HTMLElement) {
+    container.addEventListener('mousemove', this.onMouseMove);
+    container.addEventListener('mousedown', this.mouseChange);
+    container.addEventListener('mouseup', this.mouseChange);
+  }
+
+  private attachWindowDragListeners() {
+    if (!this.windowDragListenersAttached) {
+      this.windowDragListenersAttached = true;
+      this.ngZone.runOutsideAngular(() => {
+        window.addEventListener('mouseup', this.onWindowMouseUp);
+      });
+    }
+  }
+
+  private detachWindowDragListeners() {
+    if (this.windowDragListenersAttached) {
+      this.windowDragListenersAttached = false;
+      window.removeEventListener('mouseup', this.onWindowMouseUp);
+    }
+  }
+
+  private onWindowMouseUp = (event: MouseEvent) => {
+    this.detachWindowDragListeners();
+    if (this._mouseDown || this._dragableBoundaryID > -1) {
+      void this.mouseChange(event);
+    }
+  };
+
+  /**
+   * Computes pointer coordinates relative to konvaContainer using standard
+   * getBoundingClientRect() instead of deprecated/browser-inconsistent event.layerX/Y.
+   */
+  private getContainerPointerPosition(event: MouseEvent): { x: number; y: number } {
+    if (this.konvaContainer) {
+      const rect = this.konvaContainer.getBoundingClientRect();
+      return {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      };
+    }
+    return {
+      x: (event as any).layerX ?? 0,
+      y: (event as any).layerY ?? 0,
+    };
+  }
+
+  private mouseChange = async (event: MouseEvent) => {
     if (typeof event.shiftKey === 'boolean') {
       this.shiftPressed = event.shiftKey;
     }
 
+    if (event.type === 'mousedown') {
+      this.stage?.container().focus();
+      this.attachWindowDragListeners();
+    } else if (event.type === 'mouseup') {
+      this.detachWindowDragListeners();
+    }
+
     if (this.innerWidth && this.layers !== undefined) {
-      const tempLine = this.getLineNumber(event.layerX, event.layerY + Math.abs(this.layers.background.y()));
-      this.hoveredLine = tempLine > -1 ? tempLine : this.hoveredLine;
-      const maxLines = Math.ceil(this.AudioPxWidth / this.innerWidth);
+      const pointer = this.getContainerPointerPosition(event);
+      const tempLine = this.getLineNumber(pointer.x, pointer.y + Math.abs(this.layers.background.y()));
+      this.hoveredLine = tempLine > -1 ? tempLine : Math.max(0, this.hoveredLine);
+      const maxLines = Math.max(1, this.getNumberOfLines());
       const restAbsX = this.hoveredLine * this.innerWidth;
       const lineWidth = this.hoveredLine === maxLines - 1 && maxLines > 1 ? this.AudioPxWidth - restAbsX : this.innerWidth;
-      const layerX = Math.max(0, Math.min(event.layerX, lineWidth));
-      const absXPos = Math.min(this.hoveredLine * this.innerWidth + layerX, this.AudioPxWidth);
+      const localX = Math.max(0, Math.min(pointer.x - this.settings.margin.left, lineWidth));
+      const absXPos = Math.min(this.hoveredLine * this.innerWidth + localX, this.AudioPxWidth);
       const isFinishingBoundaryDrag = event.type === 'mouseup' && this._dragableBoundaryID > -1;
 
       if (
-        absXPos !== undefined &&
         (absXPos > 0 || isFinishingBoundaryDrag) &&
         this.settings?.selection.enabled &&
         this.audioChunk &&
-        (!this.canvasElements.scrollBar || event.layerX < this.canvasElements.scrollBar!.x() || isFinishingBoundaryDrag)
+        (!this.canvasElements.scrollBar || pointer.x < this.canvasElements.scrollBar.x() || isFinishingBoundaryDrag)
       ) {
         if (event.type === 'mousedown') {
           this.audioChunk.selection.start = this.audioChunk.absolutePlayposition.clone();
@@ -4312,12 +4070,11 @@ export class AudioViewerService {
         await this.setMouseClickPosition(absXPos, this.hoveredLine, event);
 
         if (this.layers !== undefined) {
-          this.updatePlayCursor();
-          this.layers.playhead.draw();
+          this.playheadController.syncImmediate(true);
         }
 
         if (event.type !== 'mousedown') {
-          this.selchange.emit(this.audioChunk.selection);
+          this.emitInZone(this.selchange, this.audioChunk.selection);
         }
         this.drawWholeSelection();
       }
@@ -4325,80 +4082,47 @@ export class AudioViewerService {
     }
   };
 
-  public getLineNumber(x: number, y: number) {
-    const numOfLines = this.getNumberOfLines();
-
-    for (let i = 0; i < numOfLines; i++) {
-      const locY = i * (this.settings.lineheight + this.settings.margin.top);
-      const locMaxY = locY + this.settings.lineheight;
-
-      if (y >= locY && y <= locMaxY) {
-        return i;
-      }
-    }
-
-    return -1;
+  public getLineNumber(_x: number, y: number): number {
+    return AudioViewerLayout.getLineNumber(y, Math.max(1, this.getNumberOfLines()), this.settings);
   }
 
-  private onMouseMove = (event: any) => {
+  private onMouseMove = (event: MouseEvent) => {
     if (typeof event.shiftKey === 'boolean') {
       this.shiftPressed = event.shiftKey;
     }
 
     if (this.canvasElements?.mouseCaret && this.layers && this.stage && this.innerWidth) {
-      const tempLine = this.getLineNumber(event.layerX, event.layerY + Math.abs(this.layers.background.y()));
-      this.hoveredLine = tempLine > -1 ? tempLine : this.hoveredLine;
-      const maxLines = Math.ceil(this.AudioPxWidth / this.innerWidth);
+      const pointer = this.getContainerPointerPosition(event);
+      const tempLine = this.getLineNumber(pointer.x, pointer.y + Math.abs(this.layers.background.y()));
+      this.hoveredLine = tempLine > -1 ? tempLine : Math.max(0, this.hoveredLine);
+      const maxLines = Math.max(1, this.getNumberOfLines());
       const restAbsX = this.hoveredLine * this.innerWidth;
       const lineWidth = this.hoveredLine === maxLines - 1 && maxLines > 1 ? this.AudioPxWidth - restAbsX : this.innerWidth;
-      const layerX = Math.max(0, Math.min(event.layerX, lineWidth));
-      const absXPos = Math.min(this.hoveredLine * this.innerWidth + layerX, this.AudioPxWidth);
+      const localX = Math.max(0, Math.min(pointer.x - this.settings.margin.left, lineWidth));
+      const absXPos = Math.min(this.hoveredLine * this.innerWidth + localX, this.AudioPxWidth);
 
       if (!this.settings.cursor.fixed) {
         this.canvasElements.mouseCaret.position({
-          x: layerX,
-          y: this.hoveredLine * (this.settings.lineheight + this.settings.margin.top),
+          x: localX + this.settings.margin.left,
+          y: this.hoveredLine * this.rowHeight,
         });
-        this.layers.playhead.batchDraw();
-        if (this.drawnSelection && this.drawnSelection.duration.samples > 0) {
-          this.drawWholeSelection();
-        }
+        this.layers.mouseCaret.batchDraw();
       }
+
       this.setMouseMovePosition(absXPos);
-      this.mousecursorchange.emit({
-        event,
-        time: this.mouseCursor,
-      });
-      this.stage.container().focus();
+
+      if (this.mousecursorchange.observed) {
+        this.emitInZone(this.mousecursorchange, {
+          event,
+          time: this.mouseCursor,
+        });
+      }
       this._focused = true;
     }
   };
-
-  private addEventListenersForContainer(container: HTMLElement) {
-    container.addEventListener('mousemove', this.onMouseMove);
-    container.addEventListener('mousedown', this.mouseChange);
-    container.addEventListener('mouseup', this.mouseChange);
-  }
 
   focus() {
     this.stage?.container().focus();
     this._focused = true;
   }
-}
-
-export interface AnnotationChange {
-  type: 'add' | 'remove' | 'change';
-  affectedLevelID: number;
-  level?: {
-    old?: OctraAnnotationAnyLevel<OctraAnnotationSegment>;
-    new?: OctraAnnotationAnyLevel<OctraAnnotationSegment>;
-  };
-  item?: {
-    old?: AnnotationAnySegment;
-    new?: AnnotationAnySegment;
-  };
-  link?: {
-    old?: OctraAnnotationLink;
-    new?: OctraAnnotationLink;
-  };
 }

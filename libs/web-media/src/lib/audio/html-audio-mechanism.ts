@@ -43,6 +43,10 @@ export class HtmlAudioMechanism extends AudioMechanism {
     );
   }
 
+  public override get currentTimeSeconds(): number | undefined {
+    return this._audio?.currentTime;
+  }
+
   set playPosition(value: SampleUnit) {
     if (this._audio) {
       this._audio.currentTime = value.seconds;

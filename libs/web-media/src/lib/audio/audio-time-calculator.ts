@@ -20,13 +20,33 @@ export class AudioTimeCalculator {
   }
 
   public samplestoAbsX(timeSamples: SampleUnit, duration?: SampleUnit): number {
+    return Math.round(this.samplesToExactAbsX(timeSamples, duration));
+  }
+
+  public samplesToExactAbsX(
+    timeSamples: SampleUnit,
+    duration?: SampleUnit,
+  ): number {
     const dur = duration ? duration : this._duration;
 
     if (dur.samples === 0) {
       throw new Error('time duration must have samples greater 0');
     }
 
-    return Math.round((timeSamples.samples / dur.samples) * this.audioPxWidth);
+    return (timeSamples.samples / dur.samples) * this.audioPxWidth;
+  }
+
+  public rawSamplesToExactAbsX(
+    samples: number,
+    durationSamples?: number,
+  ): number {
+    const durSamples = durationSamples ?? this._duration.samples;
+
+    if (durSamples === 0) {
+      throw new Error('time duration must have samples greater 0');
+    }
+
+    return (samples / durSamples) * this.audioPxWidth;
   }
 
   public absXChunktoSampleUnit(

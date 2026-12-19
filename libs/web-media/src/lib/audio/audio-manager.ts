@@ -372,6 +372,22 @@ export class AudioChunk {
     return result;
   }
 
+  /**
+   * Returns the current playback position relative to chunk start in seconds
+   * without allocating SampleUnit instances (ideal for 60/120fps animations).
+   */
+  get relativePlaypositionSeconds(): number {
+    const startSec = this._time.start.seconds;
+    if (this._status === PlayBackStatus.PLAYING) {
+      const currentSec = this.audioManager.audioMechanism?.currentTimeSeconds;
+      if (currentSec !== undefined) {
+        return Math.max(0, currentSec - startSec);
+      }
+      return Math.max(0, this.audioManager.playPosition.seconds - startSec);
+    }
+    return Math.max(0, this._playposition.seconds - startSec);
+  }
+
   set relativePlayposition(value: SampleUnit | undefined) {
     if (
       value !== undefined &&

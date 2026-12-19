@@ -67,6 +67,13 @@ export abstract class AudioMechanism {
   abstract get playBackRate(): number;
   abstract set playBackRate(value: number);
 
+  /**
+   * Returns current playback position in seconds without allocating a SampleUnit.
+   */
+  public get currentTimeSeconds(): number | undefined {
+    return this.playPosition?.seconds;
+  }
+
   public prepare(options: AudioMechanismPrepareOptions): Observable<{
     progress: number;
   }> {

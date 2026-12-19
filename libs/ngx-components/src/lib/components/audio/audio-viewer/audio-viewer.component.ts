@@ -1,12 +1,13 @@
 import {
+  AfterViewInit,
   ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
   ElementRef,
   EventEmitter,
-  HostListener,
   inject,
   Input,
+  NgZone,
   OnChanges,
   OnDestroy,
   OnInit,
@@ -21,7 +22,7 @@ import { AudioSelection, PlayBackStatus, SampleUnit } from '@octra/media';
 import { SubscriptionManager, wait } from '@octra/utilities';
 import { AudioChunk } from '@octra/web-media';
 import Konva from 'konva';
-import { Subject, Subscription, timer } from 'rxjs';
+import { Subject, Subscription } from 'rxjs';
 import { AudioViewerConfig } from './audio-viewer.config';
 import { AnnotationChange, AudioViewerService } from './audio-viewer.service';
 import Vector2d = Konva.Vector2d;
@@ -47,15 +48,15 @@ export interface CurrentLevelChangeEvent {
   encapsulation: ViewEncapsulation.ShadowDom,
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
+export class AudioViewerComponent implements OnInit, AfterViewInit, OnChanges, OnDestroy {
   av = inject(AudioViewerService);
   private renderer = inject(Renderer2);
   private elementRef = inject(ElementRef);
   private cd = inject(ChangeDetectorRef);
+  private ngZone = inject(NgZone);
 
   /**
    * annotation of type OctraAnnotation
-   * @param value
    */
   @Input() set annotation(value: OctraAnnotation<ASRContext, OctraAnnotationSegment> | undefined) {
     this.av.annotation = value ? value.clone() : undefined;
@@ -110,7 +111,6 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
 
   /**
    * defines if this signal display is split over lines
-   * @param value
    */
   @Input() set isMultiLine(value: boolean) {
     this.settings.multiLine = value;
@@ -134,7 +134,6 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
 
   /**
    * settings of the Audioviewer. You can overwrite the default values.
-   * @param value
    */
   @Input()
   public set settings(value: AudioViewerConfig) {
@@ -170,7 +169,7 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   /**
-   * defines the placeholder for silenece. E.g. if it's <code><p></code> and a segment
+   * defines the placeholder for silence. E.g. if it's <code><p></code> and a segment
    * contains this value, the segment is marked as silence.
    */
   @Input() silencePlaceholder?: string;
@@ -237,11 +236,23 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private resizing = false;
-  private lastResize = 0;
+  private pendingResize = false;
+  private resizeTimer?: ReturnType<typeof setTimeout>;
+  private resizeObserver?: ResizeObserver;
+  private lastObservedWidth = 0;
+  private lastObservedHeight = 0;
+
+  private destroyed = false;
+  private initGeneration = 0;
+  private initializedChunk?: AudioChunk;
   private subscrManager: SubscriptionManager<Subscription>;
 
   ngOnInit() {
     this.init();
+  }
+
+  ngAfterViewInit() {
+    this.setupResizeObserver();
   }
 
   ngOnChanges(changes: SimpleChanges): void {
@@ -254,20 +265,26 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
 
     const audioChunk = changes['audioChunk'];
     if (audioChunk && audioChunk.currentValue !== undefined) {
-      this.afterChunkUpdated(audioChunk.currentValue);
+      this.initializedChunk = undefined;
+      void this.afterChunkUpdated(audioChunk.currentValue);
     }
 
     const annotation = changes['annotation'];
     if (annotation && annotation.currentValue !== undefined) {
-      const parsedChanges = this.av.getChanges(annotation.previousValue, annotation.currentValue);
-      if (annotation.previousValue && annotation.currentValue) {
-        if (annotation.previousValue.selectedLevelIndex !== annotation.currentValue.selectedLevelIndex) {
-          this.av.updateAllSegments(true);
+      if (this.audioChunk && this.initializedChunk !== this.audioChunk) {
+        // AudioChunk arrived before annotation was ready -> initialize now
+        void this.afterChunkUpdated(this.audioChunk);
+      } else {
+        const parsedChanges = this.av.getChanges(annotation.previousValue, annotation.currentValue);
+        if (annotation.previousValue && annotation.currentValue) {
+          if (annotation.previousValue.selectedLevelIndex !== annotation.currentValue.selectedLevelIndex) {
+            this.av.updateAllSegments(true);
+          } else {
+            this.afterLevelUpdated(parsedChanges, annotation.previousValue);
+          }
         } else {
           this.afterLevelUpdated(parsedChanges, annotation.previousValue);
         }
-      } else {
-        this.afterLevelUpdated(parsedChanges, annotation.previousValue);
       }
     }
 
@@ -282,12 +299,95 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.initGeneration++;
+
+    if (this.resizeTimer !== undefined) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = undefined;
+    }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = undefined;
+
     this.subscrManager.destroy();
     this.av.destroy();
   }
 
+  private setupResizeObserver() {
+    const target = this.konvaContainer?.nativeElement ?? this.elementRef.nativeElement;
+    if (typeof ResizeObserver === 'undefined' || !target) {
+      return;
+    }
+
+    this.ngZone.runOutsideAngular(() => {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.destroyed) {
+          return;
+        }
+        const currentWidth = this.width ?? 0;
+        const currentHeight = this.height ?? 0;
+
+        if (currentWidth <= 0 || currentHeight <= 0) {
+          return;
+        }
+
+        if (currentWidth === this.lastObservedWidth && currentHeight === this.lastObservedHeight) {
+          return;
+        }
+        this.lastObservedWidth = currentWidth;
+        this.lastObservedHeight = currentHeight;
+
+        // If initial chunk initialization was skipped while element had 0 dimensions, initialize now
+        if (this.audioChunk && this.initializedChunk !== this.audioChunk) {
+          void this.afterChunkUpdated(this.audioChunk);
+          return;
+        }
+
+        this.scheduleResize();
+      });
+
+      this.resizeObserver.observe(target);
+    });
+  }
+
+  private scheduleResize() {
+    if (this.resizeTimer !== undefined) {
+      clearTimeout(this.resizeTimer);
+    }
+
+    this.resizeTimer = setTimeout(() => {
+      this.resizeTimer = undefined;
+      void this.executeResize();
+    }, 100);
+  }
+
+  private async executeResize() {
+    if (this.destroyed) {
+      return;
+    }
+    if (this.resizing) {
+      // Latest-wins: ensure we run once more with the newest dimensions after current resize finishes
+      this.pendingResize = true;
+      return;
+    }
+
+    this.resizing = true;
+    try {
+      await this.av.onResize(this.width, this.height);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      this.resizing = false;
+      if (this.pendingResize && !this.destroyed) {
+        this.pendingResize = false;
+        void this.executeResize();
+      }
+    }
+  }
+
   async afterChunkUpdated(audioChunk?: AudioChunk) {
     if (audioChunk) {
+      const generation = ++this.initGeneration;
       this.subscrManager.removeByTag('audioChunkStatusChange');
       this.subscrManager.removeByTag('audioChunkChannelFinished');
       this.subscrManager.removeByTag('initializeAVAfterChunkChange');
@@ -321,21 +421,43 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
           }
         });
 
+        if (this.destroyed || generation !== this.initGeneration) {
+          return;
+        }
+
         // channel data is ready
         await wait(0);
 
-        if (this.width && this.height && audioChunk && this.av.annotation?.currentLevel && this.av.annotation.currentLevel.items.length > 0) {
-          this.av.initialize(this.width, this.height, this.konvaContainer?.nativeElement, audioChunk);
+        if (this.destroyed || generation !== this.initGeneration) {
+          return;
+        }
+
+        const currentWidth = this.width;
+        const currentHeight = this.height;
+
+        if (currentWidth && currentHeight && audioChunk && this.av.annotation?.currentLevel && this.av.annotation.currentLevel.items.length > 0) {
+          this.lastObservedWidth = currentWidth;
+          this.lastObservedHeight = currentHeight;
+          this.av.initialize(currentWidth, currentHeight, this.konvaContainer?.nativeElement, audioChunk);
 
           await this.av.initializeSettings();
+
+          if (this.destroyed || generation !== this.initGeneration) {
+            return;
+          }
+
           this.av.initializeView();
-        } else {
-          // ignore
+          this.initializedChunk = audioChunk;
         }
       } catch (e) {
-        console.error(e);
+        if (!this.destroyed) {
+          console.error(e);
+        }
       }
-      this.cd.markForCheck();
+
+      if (!this.destroyed) {
+        this.cd.markForCheck();
+      }
     } else {
       console.error(`AudioViewer: chunk is undefined.`);
     }
@@ -343,7 +465,6 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
 
   private afterLevelUpdated(changes: AnnotationChange[], oldAnnotation: OctraAnnotation<ASRContext, OctraAnnotationSegment>) {
     if (this.av.currentLevel && this.av.currentLevel.items.length > 0) {
-      // subscribe to levelChanges for extern changes
       this.subscrManager.removeByTag('externLevelChanges');
       this.av.applyChanges(
         changes.filter((a) => a.affectedLevelID === this.av.currentLevel!.id),
@@ -365,7 +486,11 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
 
   async scrollToUnit(id: number) {
     this.av.scrollToUnit(id);
-    const index = this.annotation.currentLevel.items.findIndex((a) => a.id === id);
+    const items = this.annotation?.currentLevel?.items;
+    if (!items) {
+      return;
+    }
+    const index = items.findIndex((a) => a.id === id);
     if (index > -1) {
       await this.selectSegment(index);
     }
@@ -382,33 +507,12 @@ export class AudioViewerComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   onSecondsPerLineChanged(secondsPerLine: number) {
-    this.av.onSecondsPerLineChanged(secondsPerLine);
+    void this.av.onSecondsPerLineChanged(secondsPerLine);
     this.cd.markForCheck();
   }
 
-  @HostListener('window:resize')
-  onWindowResize() {
-    const wait = 100;
-    this.lastResize = Date.now();
-    this.subscrManager.removeByTag('resize');
-    this.subscrManager.add(
-      timer(wait).subscribe({
-        next: async () => {
-          if (Date.now() - this.lastResize >= wait && !this.resizing) {
-            this.resizing = true;
-            try {
-              this.lastResize = Date.now();
-              await this.av.onResize(this.width, this.height);
-              this.resizing = false;
-            } catch (e) {
-              console.error(e);
-              this.resizing = false;
-            }
-          }
-        },
-      }),
-      'resize',
-    );
+  public onWindowResize() {
+    this.scheduleResize();
   }
 
   public redraw() {

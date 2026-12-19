@@ -5,6 +5,9 @@ export class PlayCursor {
   private readonly _innerWidth: number;
 
   private _absX: number;
+  private _timePosDirty = false;
+  private _pendingCalc?: AudioTimeCalculator;
+  private _pendingChunk?: AudioChunk;
 
   get absX(): number {
     return this._absX;
@@ -13,6 +16,13 @@ export class PlayCursor {
   private _timePos: SampleUnit | undefined;
 
   get timePos(): SampleUnit | undefined {
+    if (this._timePosDirty && this._pendingCalc && this._pendingChunk) {
+      this._timePos = this._pendingCalc.absXChunktoSampleUnit(
+        Math.round(this._absX),
+        this._pendingChunk,
+      );
+      this._timePosDirty = false;
+    }
     return this._timePos;
   }
 
@@ -33,7 +43,9 @@ export class PlayCursor {
     chunk: AudioChunk,
   ) {
     this._absX = Math.max(0, Math.min(absx, audioPxWidth));
-    this._timePos = audioTCalculator.absXChunktoSampleUnit(absx, chunk);
+    this._pendingCalc = audioTCalculator;
+    this._pendingChunk = chunk;
+    this._timePosDirty = true;
   }
 
   public changeSamples(
@@ -42,9 +54,9 @@ export class PlayCursor {
     chunk?: AudioChunk,
   ) {
     this._timePos = sample.clone();
+    this._timePosDirty = false;
     const duration =
-      !(chunk === undefined || chunk === undefined) &&
-      chunk.time.start.samples < chunk.time.end.samples
+      chunk !== undefined && chunk.time.start.samples < chunk.time.end.samples
         ? chunk.time.end.sub(chunk.time.start)
         : undefined;
 
